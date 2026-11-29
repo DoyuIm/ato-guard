@@ -30,6 +30,9 @@ def evidence(row) -> list[str]:
         e.append(f"최근 1시간 실패 {row.acct_fails_1h}회")
     if row.action in ACTION_KO:
         e.append(f"로그인 직후 {ACTION_KO[row.action]} 시도")
+    if getattr(row, "decision", "") == "step_up_session":
+        e.append(f"로그인 후 {row.pages_before_account:.0f}페이지·{row.secs_to_account:.0f}초 만에 "
+                 f"계정 페이지 진입(평소보다 {'빠름' if row.s_secs_vs_usual < 0 else '느림'})")
     return e
 
 

@@ -10,10 +10,15 @@ STEP_UP = 0.97   # 추가 인증(OTP, 이메일 확인)
 BLOCK = 0.995    # 차단 + 사용자 알림
 SENSITIVE_ACTIONS = {"password_change", "points_redeem", "contact_change"}
 SENSITIVE_STEP_UP = 0.85  # 로그인은 통과했어도 민감 행동 직전에 다시 확인
+SESSION_STEP_UP = 0.96    # 계정 페이지 진입 시점 점수. 정상 오탐 합계 3% 이내가 되도록 시드 5개로 정함
 
 
 def decide(df: pd.DataFrame) -> pd.DataFrame:
-    """rule_score, model_score, speed_kmh, action 열이 있는 df에 판정을 붙인다."""
+    """rule_score, model_score, speed_kmh, action 열이 있는 df에 판정을 붙인다.
+
+    session_score 열이 있으면 계정 페이지 진입 시점의 2차 확인(step_up_session)도 한다.
+    login_decision은 2차 확인 전, 로그인 시점만의 판정이다.
+    """
     risk = np.maximum(df["rule_score"], df["model_score"])
     impossible = df["speed_kmh"] > IMPOSSIBLE_KMH
     risk = np.where(impossible, np.maximum(risk, STEP_UP), risk)
@@ -25,4 +30,9 @@ def decide(df: pd.DataFrame) -> pd.DataFrame:
     escalate = ((decision == "allow") & df["action"].isin(SENSITIVE_ACTIONS)
                 & (risk >= SENSITIVE_STEP_UP))
     decision = np.where(escalate, "step_up_action", decision)
-    return df.assign(risk=risk, decision=decision)
+    login_decision = decision
+    if "session_score" in df:
+        # NaN(계정 페이지 미방문)은 비교 결과가 False라서 2차 확인을 하지 않는다.
+        session = (decision == "allow") & (df["session_score"] >= SESSION_STEP_UP)
+        decision = np.where(session, "step_up_session", decision)
+    return df.assign(risk=risk, login_decision=login_decision, decision=decision)

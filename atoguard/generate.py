@@ -130,7 +130,45 @@ def _targeted_ato(rng, users, normal_rows, n=40):
     return rows
 
 
-def generate(n_users: int = 500, seed: int = 7) -> tuple[pd.DataFrame, set[str]]:
+def _sessions(rng, df, nav_habit=True):
+    """성공한 로그인마다 로그인 이후 세션 행동을 붙인다.
+
+    정상 사용자는 사람마다 습관(세션당 페이지 수, 계정 페이지 방문 빈도)이 있다.
+    nav_habit=True면 계정 페이지에 가기 전에 보는 페이지 수도 사람마다 일정하다.
+    False면 매 세션 무작위라서 습관이 없다(세션 특징이 효과를 내는지 비교용).
+    공격자의 70%는 로그인하자마자 계정·결제 페이지로 직행하고, 30%는 피해자의
+    평소 습관을 흉내 내서 세션만으로는 구별되지 않는다.
+    """
+    habit = {u: (rng.uniform(3, 12), rng.uniform(0.1, 0.5), rng.uniform(0.5, 6))
+             for u in df.user_id.unique()}
+    pages, visited, before, secs = [], [], [], []
+    for r in df.itertuples(index=False):
+        if not r.success:
+            pages.append(0), visited.append(False), before.append(np.nan), secs.append(np.nan)
+            continue
+        mean_pages, p_account, mean_before = habit[r.user_id]
+        if r.label == 1 and rng.random() < 0.7:  # 직행형 공격자
+            n = int(rng.integers(1, 5))
+            k = int(rng.integers(0, 2))
+            pages.append(max(n, k + 1)), visited.append(True), before.append(k)
+            secs.append(float(rng.uniform(3, 30)))
+            continue
+        n = max(1, int(rng.poisson(mean_pages)))
+        go = r.action != "none" or rng.random() < p_account
+        if not go:
+            k = np.nan
+        elif nav_habit:
+            k = min(n - 1, int(rng.poisson(mean_before)))
+        else:
+            k = int(rng.integers(0, n))
+        pages.append(n), visited.append(go), before.append(k)
+        secs.append(float(rng.exponential(40, size=k).sum() + rng.uniform(2, 10)) if go else np.nan)
+    return df.assign(session_pages=pages, visited_account=visited,
+                     pages_before_account=before, secs_to_account=secs)
+
+
+def generate(n_users: int = 500, seed: int = 7,
+             nav_habit: bool = True) -> tuple[pd.DataFrame, set[str]]:
     """(로그 DataFrame, 알려진 악성 IP 목록)을 돌려준다."""
     rng = np.random.default_rng(seed)
     rows, users = _normal_users(rng, n_users)
@@ -138,4 +176,5 @@ def generate(n_users: int = 500, seed: int = 7) -> tuple[pd.DataFrame, set[str]]
     rows += _stuffing(rng, users, bad_ips)
     rows += _targeted_ato(rng, users, list(rows))
     df = pd.DataFrame(rows).sort_values("ts", kind="stable").reset_index(drop=True)
-    return df, bad_ips
+    # 세션 행동은 별도 난수로 만들어서, 로그인 데이터는 세션 기능 추가 전과 똑같이 유지한다.
+    return _sessions(np.random.default_rng(seed + 1), df, nav_habit), bad_ips

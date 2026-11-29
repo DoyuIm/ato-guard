@@ -8,6 +8,8 @@ import pandas as pd
 
 FEATURES = ["new_device", "new_country", "new_city", "hour_dev", "speed_kmh_log",
             "is_datacenter", "ua_mismatch", "acct_fails_1h"]
+# 로그인 이후 계정·결제 페이지에 들어가는 순간 보는 특징
+SESSION_FEATURES = ["s_pages_before", "s_secs_log", "s_secs_vs_usual", "s_before_vs_usual"]
 IMPOSSIBLE_KMH = 900  # 여객기보다 빠른 이동
 
 
@@ -72,4 +74,30 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
             h.last = (r.ts, (r.lat, r.lon))
         else:
             h.fails.append(r.ts)
+    return pd.concat([df, pd.DataFrame(out, index=df.index)], axis=1)
+
+
+def build_session_features(df: pd.DataFrame) -> pd.DataFrame:
+    """계정 페이지 방문 시점의 세션 특징을 붙인다. 방문하지 않은 행은 NaN.
+
+    '평소'는 그 사용자가 과거 세션에서 계정 페이지까지 걸린 시간과 페이지 수의 중앙값이다.
+    과거 기록이 없으면 평소 대비 값은 0으로 둔다.
+    """
+    hist: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    out = []
+    for r in df.itertuples(index=False):
+        if not r.visited_account:
+            out.append(dict.fromkeys(SESSION_FEATURES, float("nan")))
+            continue
+        past = hist[r.user_id]
+        secs_log = math.log1p(r.secs_to_account)
+        if past:
+            usual_secs = sorted(s for s, _ in past)[len(past) // 2]
+            usual_before = sorted(b for _, b in past)[len(past) // 2]
+            secs_vs, before_vs = secs_log - usual_secs, r.pages_before_account - usual_before
+        else:
+            secs_vs = before_vs = 0.0
+        out.append(dict(s_pages_before=float(r.pages_before_account), s_secs_log=secs_log,
+                        s_secs_vs_usual=secs_vs, s_before_vs_usual=float(before_vs)))
+        past.append((secs_log, float(r.pages_before_account)))
     return pd.concat([df, pd.DataFrame(out, index=df.index)], axis=1)

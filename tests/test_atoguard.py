@@ -1,6 +1,7 @@
 import pandas as pd
 
-from atoguard.features import build_features
+from atoguard.features import build_features, build_session_features
+from atoguard.generate import generate
 from atoguard.pipeline import evaluate, run
 from atoguard.risk import decide
 from atoguard.rules import apply_rules
@@ -60,3 +61,29 @@ def test_end_to_end_small():
     assert res["normal_step_up_rate"] < 0.06
     row = df[df.decision != "allow"].iloc[0]
     assert row.user_id in template_summary(row)
+
+
+def test_session_features_compare_with_users_own_past():
+    df = pd.DataFrame(dict(user_id=["u1"] * 3, visited_account=[True, False, True],
+                           pages_before_account=[5, float("nan"), 0],
+                           secs_to_account=[200.0, float("nan"), 5.0]))
+    f = build_session_features(df)
+    assert f.s_secs_vs_usual.iloc[0] == 0  # 과거 기록이 없으면 평소 대비 0
+    assert pd.isna(f.s_pages_before.iloc[1])  # 계정 페이지에 안 갔으면 NaN
+    assert f.s_secs_vs_usual.iloc[2] < 0 and f.s_before_vs_usual.iloc[2] == -5
+
+
+def test_session_step_up_only_after_login_allowed():
+    df = pd.DataFrame(dict(rule_score=[0.0, 0.0, 0.0], model_score=[0.5, 0.5, 0.99],
+                           speed_kmh=[0.0] * 3, action=["none"] * 3,
+                           session_score=[0.99, float("nan"), 0.99]))
+    out = decide(df)
+    assert list(out.decision) == ["step_up_session", "allow", "step_up"]
+    assert list(out.login_decision) == ["allow", "allow", "step_up"]
+
+
+def test_session_generation_keeps_login_data_identical():
+    a, _ = generate(n_users=60, seed=5, nav_habit=True)
+    b, _ = generate(n_users=60, seed=5, nav_habit=False)
+    login_cols = ["ts", "user_id", "ip", "device_id", "success", "action", "label"]
+    pd.testing.assert_frame_equal(a[login_cols], b[login_cols])
