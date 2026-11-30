@@ -225,3 +225,36 @@ def test_summary_checker_catches_invented_and_missing_evidence():
     bad = check(r, f"계정 {r.user_id}이 **{r.decision}** 판정, 위험도 0.123.")
     assert "0.123" in bad["invented_numbers"] and bad["markdown"]
     assert bad["coverage"] < 1 or not S.evidence(r)
+
+
+def _signup(minutes, ip="223.1.1.1", device="d1", email="kimminsu95@gmail.com", ref="", secs=40.0,
+            ip_type="mobile", redeem=float("nan"), label=0):
+    return dict(ts=T0 + pd.Timedelta(minutes=minutes), signup_id=f"s{minutes}", ip=ip, ip_type=ip_type,
+                country="KR", device_id=device, email=email, form_secs=secs, input_events=30,
+                referral_code=ref, redeem_hours=redeem, label=label, attack_type="normal", hard=False)
+
+
+def test_signup_features_and_rules_use_only_past_signups():
+    from atoguard.signup.detect import apply_signup_rules, build_signup_features
+    rows = [_signup(i, device="shared", email=f"kimminsu{1000 + i}@gmail.com") for i in range(5)]
+    f = apply_signup_rules(build_signup_features(pd.DataFrame(rows)))
+    assert list(f.device_accounts) == [0, 1, 2, 3, 4] and list(f.stem_recent_1h) == [0, 1, 2, 3, 4]
+    assert f.rule_score.iloc[0] == 0 and "device_reuse" in f.rule_hits.iloc[3]
+    assert "email_pattern" in f.rule_hits.iloc[3] and f.strong_rule.iloc[3]
+    one = apply_signup_rules(build_signup_features(pd.DataFrame([_signup(0, email="a@mailinator.com")])))
+    assert "disposable_email" in one.rule_hits.iloc[0]
+
+
+def test_signup_reward_hold_needs_risk_and_quick_redeem():
+    from atoguard.signup.detect import decide_signup
+    df = pd.DataFrame(dict(rule_score=[0.7, 0.7, 0.0, 1.0], strong_rule=[False, False, False, True],
+                           model_score=[0.5, 0.5, 0.5, 0.999], redeem_hours=[0.5, 30.0, 0.5, 0.5]))
+    out = decide_signup(df)
+    assert list(out.reward_hold) == [True, False, False, False]  # 차단된 가입은 보류 대상이 아님
+    assert list(out.decision) == ["allow", "allow", "allow", "block"]
+
+
+def test_signup_end_to_end():
+    from atoguard.signup.detect import evaluate, run
+    res = evaluate(run(seed=7))
+    assert res["attack_stopped"] > 0.9 and res["normal_verify"] < 0.06 and res["normal_block"] < 0.01

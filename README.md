@@ -8,6 +8,8 @@
 - **크리덴셜 스터핑**: 유출된 ID/PW를 데이터센터 IP 여러 개로 짧은 시간에 대량 대입
 - **표적 계정 탈취**: 해외·새벽·새 기기 로그인 직후 비밀번호 변경이나 포인트 사용
   - 어려운 케이스(25%): 피해자와 같은 도시의 국내 IP를 쓰고, 절반은 기기 지문까지 위조
+- **봇 대량 가입·프로모션 어뷰징**: 봇으로 계정을 대량 생성하거나, 작업장이 추천 코드로 계정을 여러 개 만들어
+  웰컴 포인트를 챙김([회원가입 탐지](#회원가입-봇어뷰징-탐지))
 
 ## 구조
 
@@ -96,6 +98,34 @@
 - **결론: 지금은 비지도 모델을 유지합니다.** 확인된 탈취 라벨이 쌓이면 다시 비교할 가치가 있습니다.
   합성 데이터의 공격 패턴이 단순해서 두 모델 모두 상한에 가깝다는 점도 감안해야 합니다.
 
+## 회원가입 봇·어뷰징 탐지
+
+로그인과 같은 원칙(과거만 보는 규칙·특징, 라벨 없는 모델, 모델 점수만으로는 차단 안 함)을 회원가입에 적용했습니다.
+가입 시점에 **통과 / 추가 인증(휴대폰·CAPTCHA) / 차단**을 정하고, 웰컴 포인트를 쓰는 시점에 한 번 더 보고
+**지급을 보류**합니다. 전체 리포트: [reports/signup_report.md](reports/signup_report.md)
+
+```bash
+.venv/bin/python -m atoguard.signup   # 시드 5개 → reports/signup_report.md(약 10초)
+```
+
+| 위협 | 막은 비율(5개 시드 평균) |
+|---|---|
+| 봇 대량 가입, 쉬운 캠페인(데이터센터 IP·일회용 메일·몇 초 만에 입력) | 100% |
+| 봇 대량 가입, 어려운 캠페인(주거용 프록시·매번 다른 기기·사람 속도) | 96.6% |
+| 작업장(사람이 추천 코드로 계정을 여러 개 만들고 포인트를 바로 씀) | 89.6% |
+| 정상 가입 추가 인증 / 차단 / 포인트 보류 | 3.2% / 0% / 0.8% |
+
+- **규칙**: 일회용 메일, 같은 IP·같은 기기·같은 이름 패턴 메일로 여러 가입, 데이터센터 IP, 5초 안에 작성한 양식,
+  추천 코드 몰림, 사이트 전체 가입 급증.
+- **작업장은 포인트 지급 시점이 핵심입니다.** 사람이 사람 속도로 가입해서 가입 시점에는 74%만 잡지만,
+  가입 2시간 안에 포인트를 쓰는 경향 때문에 지급 보류까지 더하면 90%가 됩니다.
+- **학습 데이터 정제**: 학습 기간 가입의 4분의 1이 봇이라 그대로 학습하면 모델만으로는 26%만 잡습니다.
+  규칙에 걸리지 않은 가입만으로 학습하면(라벨 없이) 78%가 됩니다. 대신 정상 추가 인증이 1.4% → 3.2%로 늘어서,
+  전체로는 탐지 +4.3%p와 정상 불편 +1.8%p를 맞바꾼 선택입니다.
+- **가입 급증 규칙**: 개별 신호를 모두 피하는 어려운 봇은 한꺼번에 몰려올 때 사이트 전체 가입 급증으로 잡습니다.
+  그 시간대 정상 가입도 인증을 받고, **며칠에 걸쳐 조금씩 가입하는 봇은 모델링하지 않았습니다.**
+- 정상 추가 인증이 시드에 따라 5.8%까지 올라 3% 예산을 넘기도 합니다. 급증 기준은 서비스 규모에 맞게 다시 정해야 합니다.
+
 ## 실시간 점수 API
 
 ```bash
@@ -153,6 +183,7 @@ curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m atoguard.pipeline   # 생성 → 학습 → 판정 → reports/shadow_report.md
+.venv/bin/python -m atoguard.signup           # 회원가입 봇·어뷰징 탐지 → reports/signup_report.md
 .venv/bin/python -m atoguard.summary_check    # LLM 요약 검사(API 비용 발생)
 .venv/bin/python -m atoguard.compare          # IF vs XGBoost 비교 → reports/model_comparison.md(약 20초)
 .venv/bin/python -m atoguard.sweep --rerun  # 시드 5개 임계값 스윕 → reports/threshold_sweep.*(약 1분)
@@ -184,6 +215,7 @@ LLM이 판정 근거를 지어내거나 빠뜨리지 않는지 **규칙으로** 
 지켰는지, 두 문장 이내이고 마크다운이 없는지 봅니다.
 
 ```bash
+.venv/bin/python -m atoguard.signup           # 회원가입 봇·어뷰징 탐지 → reports/signup_report.md
 .venv/bin/python -m atoguard.summary_check   # Claude·Gemini 각 20건 → reports/summary_check.md (API 비용 발생)
 ```
 
