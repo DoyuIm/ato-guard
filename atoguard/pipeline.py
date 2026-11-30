@@ -18,15 +18,24 @@ from .summarize import llm_summary
 SPLIT = START + pd.Timedelta(days=DAYS // 2)  # 앞 30일 학습, 뒤 30일 섀도 모드
 
 
+def fit_models(train: pd.DataFrame, seed: int = 7) -> tuple[AnomalyModel, AnomalyModel]:
+    """성공한 로그인(라벨은 쓰지 않음)으로 로그인 모델과 세션 모델을 학습한다.
+
+    세션 모델: 계정 페이지 진입 시점에는 로그인 특징과 세션 특징을 둘 다 안다.
+    계정 페이지에 들어간 세션만으로 따로 학습한다.
+    """
+    login_model = AnomalyModel(seed).fit(train)
+    session_model = AnomalyModel(seed, FEATURES + SESSION_FEATURES).fit(train[train.visited_account])
+    return login_model, session_model
+
+
 def run(n_users: int = 500, seed: int = 7, nav_habit: bool = True) -> pd.DataFrame:
     df, bad_ips = generate(n_users, seed, nav_habit)
     df = build_session_features(build_features(apply_rules(df, bad_ips)))
     train = df[(df.ts < SPLIT) & df.success]  # 라벨은 쓰지 않는다(비지도)
-    df["model_score"] = AnomalyModel(seed).fit(train).score(df)
-    # 2차 확인용 모델: 계정 페이지 진입 시점에는 로그인 특징과 세션 특징을 둘 다 안다.
-    # 계정 페이지에 들어간 세션만으로 따로 학습한다.
+    login_model, session_model = fit_models(train, seed)
+    df["model_score"] = login_model.score(df)
     visited = df.visited_account
-    session_model = AnomalyModel(seed, FEATURES + SESSION_FEATURES).fit(train[train.visited_account])
     df["session_score"] = float("nan")
     df.loc[visited, "session_score"] = session_model.score(df[visited])
     return R.decide(df)

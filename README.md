@@ -22,6 +22,8 @@
           (features.py, model.py) 계정 페이지까지 본 페이지 수·걸린 시간, 그 사용자의 평소 대비 차이
                                   + 로그인 특징 → 별도 Isolation Forest, ≥0.96이면 추가 인증
      → 요약 (summarize.py)       운영자용 한 줄 근거. GEMINI_API_KEY가 있으면 LLM으로 다듬음
+
+실시간 API (api.py, service.py)  위 단계를 이벤트 하나씩 처리. 배치와 같은 코드를 써서 결과가 똑같음
 ```
 
 설계 원칙
@@ -72,12 +74,45 @@
 - 표적 탈취 탐지율은 시드에 따라 크게 흩어집니다. 로그인 시점만 보면 85~100%, 세션 확인을 더하면
   95~100%입니다. 평균 하나만 보면 안 되는 이유입니다.
 
+## 실시간 점수 API
+
+```bash
+.venv/bin/uvicorn atoguard.api:app   # http://127.0.0.1:8000/docs 에서 바로 호출해 볼 수 있음
+```
+
+한 로그인에 대해 세 시점에 물어봅니다. 응답은 판정, 위험도, 걸린 규칙, 운영자용 한 줄 요약입니다.
+
+| 호출 | 시점 | 판정 |
+|---|---|---|
+| `POST /v1/logins` | 로그인 시도(성공·실패 모두) | allow / step_up / block |
+| `POST /v1/logins/{login_id}/action` | 비밀번호 변경·포인트 사용·연락처 변경 직전 | step_up_action |
+| `POST /v1/logins/{login_id}/account-page` | 계정·결제 페이지 진입(본 페이지 수, 걸린 초) | step_up_session |
+
+```bash
+curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"user_id":"u0001",
+  "ip":"45.1.2.3","ip_type":"datacenter","country":"RU","city":"Moscow","lat":55.75,"lon":37.62,
+  "device_id":"atk","ua":"pc","success":true}'
+# → "decision":"block", "summary":"[block] 계정 u0001, 위험도 0.998: 데이터센터 IP, 처음 보는 국가(RU), ..."
+```
+
+- **배치와 결과가 똑같습니다.** 규칙·특징을 "이벤트 하나씩 처리하는 상태 객체"로 만들고 배치 파이프라인도
+  같은 객체를 쓰게 바꿨습니다. 뒤 30일 3,703건을 API로 하나씩 넣었을 때 판정과 점수가 배치와 전부 같았고,
+  테스트로 계속 확인합니다.
+- **판정은 호출 순서와 무관합니다.** 매 호출마다 그 로그인에 대해 지금까지 아는 정보 전부로 판정을 다시 내립니다.
+- **속도**: 노트북에서 요청당 p50 11ms, p95 14ms(500명, 프로세스 안 측정). 시작할 때 과거 30일로 준비하는 데 약 3초.
+- **PoC 한계**:
+  - 사용자 평소 패턴과 IP 최근 기록을 프로세스 메모리에 둡니다. 재시작하면 사라지고 워커를 여러 개 띄우면 상태가 갈라집니다.
+    실서비스라면 Redis 같은 공유 저장소로 옮겨야 합니다.
+  - 시작할 때 합성 데이터로 준비합니다(`ATO_USERS`, `ATO_SEED`). 실서비스라면 로그 저장소의 과거 로그로 `Scorer.fit()`을 부릅니다.
+  - API 인증이 없습니다. 내부망 전용 서비스라는 전제입니다.
+
 ## 실행
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m atoguard.pipeline   # 생성 → 학습 → 판정 → reports/shadow_report.md
 .venv/bin/python -m atoguard.sweep --rerun  # 시드 5개 임계값 스윕 → reports/threshold_sweep.*(약 1분)
+.venv/bin/uvicorn atoguard.api:app           # 실시간 점수 API
 .venv/bin/python -m pytest -q
 ```
 

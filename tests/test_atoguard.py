@@ -103,3 +103,56 @@ def test_sweep_summary_has_mean_and_range():
                             caught=[0.9, 1.0], ato_caught=[0.8, 1.0], normal_step_up=[0.02, 0.04]))
     s = summarize(res).iloc[0]
     assert s.caught_mean == 0.95 and s.normal_step_up_min == 0.02 and s.normal_step_up_max == 0.04
+
+
+def _event(r):
+    return dict(user_id=r.user_id, ip=r.ip, ip_type=r.ip_type, country=r.country, city=r.city,
+                lat=float(r.lat), lon=float(r.lon), device_id=r.device_id, ua=r.ua,
+                success=bool(r.success), ts=r.ts)
+
+
+def test_realtime_scorer_matches_batch_pipeline():
+    from atoguard.pipeline import SPLIT
+    from atoguard.service import Scorer
+    batch = run(n_users=40, seed=3)
+    scorer = Scorer.bootstrap(40, 3)
+    live, _ = generate(40, 3)
+    window = (live.ts >= SPLIT) & (live.ts < SPLIT + pd.Timedelta(days=5))
+    got = []
+    for r in live[window].itertuples(index=False):
+        v = scorer.login(_event(r))
+        # 계정 페이지를 민감 행동보다 먼저 불러도 최종 판정은 같아야 한다
+        if r.visited_account:
+            v = scorer.account_page(v["login_id"], r.pages_before_account, r.secs_to_account)
+        if r.action != "none":
+            v = scorer.sensitive_action(v["login_id"], r.action)
+        got.append(v)
+    want = batch[window.values]
+    assert [g["decision"] for g in got] == list(want.decision)
+    assert [g["model_score"] for g in got] == list(want.model_score)
+
+
+def test_api_endpoints():
+    from fastapi.testclient import TestClient
+    from atoguard.api import create_app
+    from atoguard.pipeline import SPLIT
+    from atoguard.service import Scorer
+    df, bad_ips = generate(40, 3)
+    with TestClient(create_app(Scorer.bootstrap(40, 3))) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        last = df[(df.ts < SPLIT) & df.success & (df.label == 0)].iloc[-1]
+        normal = _event(last) | dict(ts=str(last.ts + pd.Timedelta(days=1)))
+        r = client.post("/v1/logins", json=normal).json()
+        assert r["decision"] == "allow"
+        page = client.post(f"/v1/logins/{r['login_id']}/account-page",
+                           json=dict(pages_before=3, secs=120)).json()
+        assert page["session_score"] is not None
+        attack = normal | dict(ip=sorted(bad_ips)[0], ip_type="datacenter", country="RU",
+                               city="Moscow", lat=55.75, lon=37.62, device_id="atk", ua="pc")
+        r = client.post("/v1/logins", json=attack).json()
+        assert r["decision"] == "block" and "known_bad_ip" in r["rule_hits"]
+        failed = client.post("/v1/logins", json=normal | dict(success=False)).json()
+        assert client.post(f"/v1/logins/{failed['login_id']}/account-page",
+                           json=dict(pages_before=0, secs=3)).status_code == 409
+        assert client.post("/v1/logins/nope/action", json=dict(action="points_redeem")).status_code == 404
+        assert client.post("/v1/logins", json=normal | dict(ip_type="vpn")).status_code == 422
