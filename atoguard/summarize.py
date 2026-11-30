@@ -61,7 +61,10 @@ def template_summary(row) -> str:
 
 
 SYSTEM = ("보안 운영자에게 보여줄 로그인 이상 징후 요약을 한국어 한두 문장으로 쓴다. "
-          "주어진 근거에 없는 내용은 추가하지 않는다. 판정 이름과 계정 ID는 그대로 둔다.")
+          "주어진 근거에 없는 내용은 추가하지 않는다. 판정 이름과 계정 ID는 그대로 둔다. "
+          "근거 항목은 하나도 빠뜨리지 않는다. 비슷해 보이는 항목(예: '처음 보는 기기'와 "
+          "'평소와 다른 기기 종류')도 합치지 말고 각각 적는다. "
+          "숫자는 근거에 적힌 값 그대로 쓴다. 마크다운(굵은 글씨, 목록, 코드 표시)은 쓰지 않는다.")
 # 거절(refusal) 시 서버가 다른 모델로 다시 돌려 주는 fallbacks를 지원하는 Claude 모델
 CLAUDE_FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5",
                           "claude-opus-5", "claude-sonnet-5-5"}
@@ -150,10 +153,17 @@ def _gemini(base: str) -> str | None:
                     body = json.load(resp)
                 break
             except urllib.error.HTTPError as e:
-                # 503(일시 과부하)·429(한도)는 잠깐 기다렸다가 다시 시도한다.
+                if e.code == 429:
+                    detail = e.read().decode(errors="replace")
+                    if "PerDay" in detail:  # 하루 한도는 기다려도 풀리지 않는다
+                        _disabled.add("gemini")
+                        log.warning("Gemini 하루 요청 한도를 다 썼습니다(무료 티어는 모델별 하루 20건 등). "
+                                    "이번 실행에서는 Gemini를 건너뜁니다.")
+                        return None
+                # 503(일시 과부하)·429(분당 요청 한도)는 기다렸다가 다시 시도한다.
                 if e.code not in (429, 503) or attempt == 2:
                     raise
-                time.sleep(2 * (attempt + 1))
+                time.sleep((10 if e.code == 429 else 2) * (attempt + 1))
         return body["candidates"][0]["content"]["parts"][0]["text"].strip() or None
     except urllib.error.HTTPError as e:
         if e.code in (400, 401, 403):

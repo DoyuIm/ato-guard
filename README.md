@@ -153,6 +153,7 @@ curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m atoguard.pipeline   # 생성 → 학습 → 판정 → reports/shadow_report.md
+.venv/bin/python -m atoguard.summary_check    # LLM 요약 검사(API 비용 발생)
 .venv/bin/python -m atoguard.compare          # IF vs XGBoost 비교 → reports/model_comparison.md(약 20초)
 .venv/bin/python -m atoguard.sweep --rerun  # 시드 5개 임계값 스윕 → reports/threshold_sweep.*(약 1분)
 .venv/bin/uvicorn atoguard.api:app           # 실시간 점수 API
@@ -174,3 +175,26 @@ cp .env.example .env   # 그다음 .env에 ANTHROPIC_API_KEY 또는 GEMINI_API_K
 - Claude는 기본 `claude-opus-5-5`를 짧은 요약에 맞게 낮은 effort로 부르고, 안전 정책으로 거절되면 서버가 다른 모델로
   다시 시도하는 fallback을 켜 두었습니다.
 - 셸에서 `export`한 값이 `.env`보다 우선합니다.
+- Gemini 무료 티어는 **모델별 하루 20건** 같은 한도가 있습니다. 하루 한도에 걸리면 그 실행에서는 Gemini를 건너뜁니다.
+
+### LLM 요약 검사
+
+LLM이 판정 근거를 지어내거나 빠뜨리지 않는지 **규칙으로** 검사합니다(LLM 채점 없음, 같은 입력이면 같은 결과).
+요약에 근거에 없는 숫자가 있는지, 근거 항목마다 핵심 값(괄호 안 값·숫자·규칙 이름)이 남았는지, 계정 ID와 판정을
+지켰는지, 두 문장 이내이고 마크다운이 없는지 봅니다.
+
+```bash
+.venv/bin/python -m atoguard.summary_check   # Claude·Gemini 각 20건 → reports/summary_check.md (API 비용 발생)
+```
+
+| 요약기 | 지어낸 숫자 | 근거 전부 유지 | 마크다운 | 비고 |
+|---|---|---|---|---|
+| Claude, 수정 전 | 0% | 100% | 15% | `**block**`처럼 굵은 글씨 사용 |
+| Claude, 수정 후 | 0% | 100% | **0%** | 20/20 통과 |
+| Gemini, 수정 전 | 0% | 89% | 0% | "평소와 다른 기기 종류"를 "기기(pc)"에 합쳐 빠뜨림 2건 |
+| Gemini, 수정 후 | 0% | 100% | 0% | 하루 한도로 4건만 측정, 다시 재야 함 |
+
+- 프롬프트에 "근거 항목은 비슷해 보여도 합치지 말고 각각 적기", "마크다운 쓰지 않기"를 더했습니다.
+- 처음 검사에서 "평소와 다른 **종류의** 기기"처럼 같은 뜻의 다른 표현을 누락으로 잘못 센 경우가 있어 검사기를 고쳤고,
+  수정 전 결과도 같은 검사기로 다시 채점했습니다(API 재호출 없음).
+- 두 모델 모두 숫자를 바꾸거나 지어낸 경우는 없었습니다.

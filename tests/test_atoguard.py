@@ -212,3 +212,16 @@ def test_model_comparison_matches_false_positives():
     for r in rows.values():
         assert 0 <= r["roc_auc"] <= 1 and r["hard_ato_caught"] <= r["hard_ato"]
         assert r["normal_step_up"] <= target + 1e-9  # 같은 오탐(또는 그 이하)에서 비교한다
+
+
+def test_summary_checker_catches_invented_and_missing_evidence():
+    from atoguard.summary_check import check, sample
+    from atoguard import summarize as S
+    rows = sample(run(n_users=80, seed=3), 10)
+    for r in rows.itertuples():  # 템플릿 요약 자체는 항상 통과해야 한다
+        c = check(r, S.template_summary(r))
+        assert c["invented_numbers"] == "" and c["coverage"] == 1 and c["keeps_ids"] and not c["markdown"]
+    r = rows.iloc[0]
+    bad = check(r, f"계정 {r.user_id}이 **{r.decision}** 판정, 위험도 0.123.")
+    assert "0.123" in bad["invented_numbers"] and bad["markdown"]
+    assert bad["coverage"] < 1 or not S.evidence(r)
