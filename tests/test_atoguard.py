@@ -87,3 +87,19 @@ def test_session_generation_keeps_login_data_identical():
     b, _ = generate(n_users=60, seed=5, nav_habit=False)
     login_cols = ["ts", "user_id", "ip", "device_id", "success", "action", "label"]
     pd.testing.assert_frame_equal(a[login_cols], b[login_cols])
+
+
+def test_higher_threshold_never_adds_step_ups():
+    df = run(n_users=80, seed=3)
+    low = decide(df, step_up=0.95, session_step_up=0.90)
+    high = decide(df, step_up=0.99, session_step_up=0.99)
+    assert ((high.decision != "allow") <= (low.decision != "allow")).all()
+    pd.testing.assert_frame_equal(decide(df), decide(df, step_up=0.97, session_step_up=0.96))
+
+
+def test_sweep_summary_has_mean_and_range():
+    from atoguard.sweep import summarize
+    res = pd.DataFrame(dict(sweep=["login"] * 2, seed=[1, 2], threshold=[0.97] * 2,
+                            caught=[0.9, 1.0], ato_caught=[0.8, 1.0], normal_step_up=[0.02, 0.04]))
+    s = summarize(res).iloc[0]
+    assert s.caught_mean == 0.95 and s.normal_step_up_min == 0.02 and s.normal_step_up_max == 0.04
