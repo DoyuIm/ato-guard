@@ -21,7 +21,7 @@
      → [4] 세션 확인             로그인을 통과한 뒤 계정·결제 페이지에 들어가는 순간 2차 점수
           (features.py, model.py) 계정 페이지까지 본 페이지 수·걸린 시간, 그 사용자의 평소 대비 차이
                                   + 로그인 특징 → 별도 Isolation Forest, ≥0.96이면 추가 인증
-     → 요약 (summarize.py)       운영자용 한 줄 근거. GEMINI_API_KEY가 있으면 LLM으로 다듬음
+     → 요약 (summarize.py)       운영자용 한 줄 근거. Claude·Gemini 키가 있으면 LLM으로 다듬음
 
 실시간 API (api.py, service.py)  위 단계를 이벤트 하나씩 처리. 배치와 같은 코드를 써서 결과가 똑같음
 ```
@@ -137,4 +137,17 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m pytest -q
 ```
 
-LLM 요약을 쓰려면 `GEMINI_API_KEY`를 설정합니다(무료 티어 가능, 모델은 `GEMINI_MODEL`로 변경). 키가 없으면 템플릿 요약을 씁니다.
+### LLM 요약(선택)
+
+운영자 요약을 LLM으로 다듬으려면 `.env`에 키를 넣습니다. 키가 없어도 다른 기능은 모두 동작하고, 요약은 템플릿을 씁니다.
+
+```bash
+cp .env.example .env   # 그다음 .env에 ANTHROPIC_API_KEY 또는 GEMINI_API_KEY를 채움(.env는 git에 올라가지 않음)
+```
+
+- `LLM_PROVIDER=auto`(기본): 키가 있는 순서대로 **Claude → Gemini**를 시도하고, 앞이 실패하면(키 만료·한도 초과 등)
+  다음으로 넘어갑니다. 둘 다 실패하면 이유를 경고로 남기고 템플릿을 씁니다.
+- `claude` / `gemini`로 하나만 쓰거나, `template`으로 LLM을 끌 수 있습니다. 모델은 `CLAUDE_MODEL`, `GEMINI_MODEL`로 바꿉니다.
+- Claude는 기본 `claude-opus-5-5`를 짧은 요약에 맞게 낮은 effort로 부르고, 안전 정책으로 거절되면 서버가 다른 모델로
+  다시 시도하는 fallback을 켜 두었습니다.
+- 셸에서 `export`한 값이 `.env`보다 우선합니다.

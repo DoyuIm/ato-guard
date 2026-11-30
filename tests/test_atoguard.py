@@ -179,3 +179,26 @@ def test_dashboard_page_runs_and_slider_changes_metrics():
     before = at.metric[2].value  # 정상 로그인 추가 인증
     at.slider(key="t_login").set_value(0.90).run()
     assert not at.exception and at.metric[2].value != before
+
+
+def test_llm_summary_falls_back_claude_then_gemini_then_template(monkeypatch):
+    from atoguard import summarize as S
+    row = run(n_users=40, seed=3).query("decision != 'allow'").iloc[0]
+    monkeypatch.setattr(S, "_disabled", set())
+    for k in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "LLM_PROVIDER"):
+        monkeypatch.delenv(k, raising=False)
+    assert S.providers() == [] and S.llm_summary(row) == S.template_summary(row)
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    calls = []
+    monkeypatch.setattr(S, "_claude", lambda base: calls.append("claude") or None)  # 키 만료 등으로 실패
+    monkeypatch.setattr(S, "_gemini", lambda base: calls.append("gemini") or "gemini 요약")
+    assert S.providers() == ["claude", "gemini"]
+    assert S.llm_summary(row) == "gemini 요약" and calls == ["claude", "gemini"]
+
+    monkeypatch.setenv("LLM_PROVIDER", "template")
+    assert S.llm_summary(row) == S.template_summary(row)
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+    S._disabled.add("claude")  # 키가 거부되면 같은 실행에서 다시 시도하지 않는다
+    assert S.providers() == ["gemini"]

@@ -13,7 +13,7 @@ from .features import FEATURES, SESSION_FEATURES, build_features, build_session_
 from .generate import DAYS, START, generate
 from .model import AnomalyModel
 from .rules import apply_rules
-from .summarize import llm_summary
+from .summarize import llm_summary, provider_label
 
 SPLIT = START + pd.Timedelta(days=DAYS // 2)  # 앞 30일 학습, 뒤 30일 섀도 모드
 
@@ -112,7 +112,7 @@ def write_report(df: pd.DataFrame, res: dict, path: Path, no_habit: dict | None 
         f"그 대가로 추가 인증을 받은 정상 로그인 {pct('session_step_up_normal_rate')}.",
         "효과는 '사용자마다 탐색 습관이 일정하다'는 가정에 달려 있다. 피해자 습관을 흉내 내는 공격자는 "
         "세션 특징으로도 잡히지 않는다.",
-        "", "## 운영자용 요약 예시", "",
+        "", "## 운영자용 요약 예시", "", f"요약 생성: {provider_label()}", "",
         *[f"- {'공격' if r.label else '정상'} · {llm_summary(r)}" for r in samples.itertuples()],
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
