@@ -74,6 +74,28 @@
 - 표적 탈취 탐지율은 시드에 따라 크게 흩어집니다. 로그인 시점만 보면 85~100%, 세션 확인을 더하면
   95~100%입니다. 평균 하나만 보면 안 되는 이유입니다.
 
+### 지도학습(XGBoost)으로 바꾸면 나아질까
+
+라벨을 쓰는 XGBoost를 같은 특징·같은 기간·같은 규칙과 위험도 대응에 넣고, 로그인 시점 모델만 바꿔서
+시드 5개로 비교했습니다. 주 비교는 **정상 로그인 추가 인증 비율을 현재 모델과 같게 맞춘 상태**의 탐지율입니다.
+전체 표: [reports/model_comparison.md](reports/model_comparison.md)
+
+| 모델 | PR-AUC | 탐지율 | 표적 탈취 | 어려운 표적 탈취(5개 시드 합) |
+|---|---|---|---|---|
+| Isolation Forest (비지도, 현재) | 0.906 | 97.7% | 95.0% | 14/19건 |
+| XGBoost (지도학습) | 0.923 | 97.7% | 95.1% | 14/19건 |
+| XGBoost, 어려운 표적 탈취 라벨 없이 학습 | 0.923 | 94.3% | 88.1% | **7/19건** |
+| IF + XGBoost (높은 점수) | 0.913 | 97.2% | 94.1% | 13/19건 |
+
+- **같은 오탐에서는 차이가 없습니다.** 순위 지표(PR-AUC)는 XGBoost가 조금 높지만 탐지율은 같습니다.
+- **라벨이 없는 공격 유형에는 크게 약해집니다.** 국내 IP로 들어온 어려운 표적 탈취를 학습 라벨에서 빼면 그 유형을
+  절반만 잡습니다. 실서비스에서 확인된 탈취 사례는 적고 늦게 모이므로, 새 수법이 나오면 이 상황이 됩니다.
+- **운영 임계값을 그대로 쓰면 오탐이 흔들립니다.** XGBoost 확률은 몇 개 값에 몰려 있어서, 학습 기간 기준 0.97을
+  그대로 쓰면 정상 추가 인증이 시드에 따라 2.2~3.6%로 움직입니다(IF는 2.6~2.8%).
+- 둘을 합쳐도(높은 점수 사용) 나아지지 않았습니다.
+- **결론: 지금은 비지도 모델을 유지합니다.** 확인된 탈취 라벨이 쌓이면 다시 비교할 가치가 있습니다.
+  합성 데이터의 공격 패턴이 단순해서 두 모델 모두 상한에 가깝다는 점도 감안해야 합니다.
+
 ## 실시간 점수 API
 
 ```bash
@@ -131,6 +153,7 @@ curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m atoguard.pipeline   # 생성 → 학습 → 판정 → reports/shadow_report.md
+.venv/bin/python -m atoguard.compare          # IF vs XGBoost 비교 → reports/model_comparison.md(약 20초)
 .venv/bin/python -m atoguard.sweep --rerun  # 시드 5개 임계값 스윕 → reports/threshold_sweep.*(약 1분)
 .venv/bin/uvicorn atoguard.api:app           # 실시간 점수 API
 .venv/bin/streamlit run dashboard.py         # 운영 대시보드

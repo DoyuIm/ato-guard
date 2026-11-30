@@ -202,3 +202,13 @@ def test_llm_summary_falls_back_claude_then_gemini_then_template(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "auto")
     S._disabled.add("claude")  # 키가 거부되면 같은 실행에서 다시 시도하지 않는다
     assert S.providers() == ["gemini"]
+
+
+def test_model_comparison_matches_false_positives():
+    from atoguard.compare import VARIANTS, compare_seed
+    rows = {r["variant"]: r for r in compare_seed(run(n_users=80, seed=3), 3)}
+    assert set(rows) == set(VARIANTS)
+    target = rows["if"]["normal_step_up"]
+    for r in rows.values():
+        assert 0 <= r["roc_auc"] <= 1 and r["hard_ato_caught"] <= r["hard_ato"]
+        assert r["normal_step_up"] <= target + 1e-9  # 같은 오탐(또는 그 이하)에서 비교한다
