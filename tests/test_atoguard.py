@@ -156,3 +156,26 @@ def test_api_endpoints():
                            json=dict(pages_before=0, secs=3)).status_code == 409
         assert client.post("/v1/logins/nope/action", json=dict(action="points_redeem")).status_code == 404
         assert client.post("/v1/logins", json=normal | dict(ip_type="vpn")).status_code == 422
+
+
+def test_dashboard_tables_follow_decisions():
+    from atoguard.dashboard_data import attack_breakdown, missed_attacks, review_queue
+    df = run(n_users=60, seed=3)
+    q = review_queue(df)
+    assert len(q) and (q["판정"] != "통과").all() and q["위험도"].is_monotonic_decreasing
+    m = missed_attacks(df)
+    from atoguard.pipeline import SPLIT
+    shadow_attacks = df[(df.ts >= SPLIT) & df.success & (df.label == 1)]
+    assert attack_breakdown(df)["합계"].sum() >= len(m)
+    loose = missed_attacks(decide(df, step_up=0.90, session_step_up=0.80))
+    assert len(loose) <= len(m) <= len(shadow_attacks)
+
+
+def test_dashboard_page_runs_and_slider_changes_metrics():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "dashboard.py"), default_timeout=180).run()
+    assert not at.exception
+    before = at.metric[2].value  # 정상 로그인 추가 인증
+    at.slider(key="t_login").set_value(0.90).run()
+    assert not at.exception and at.metric[2].value != before

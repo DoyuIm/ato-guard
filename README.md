@@ -106,6 +106,26 @@ curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"
   - 시작할 때 합성 데이터로 준비합니다(`ATO_USERS`, `ATO_SEED`). 실서비스라면 로그 저장소의 과거 로그로 `Scorer.fit()`을 부릅니다.
   - API 인증이 없습니다. 내부망 전용 서비스라는 전제입니다.
 
+## 운영 대시보드
+
+```bash
+.venv/bin/streamlit run dashboard.py   # http://localhost:8501
+```
+
+섀도 모드 결과를 운영자 시점에서 보는 Streamlit 화면입니다. 사이드바에서 시드와 임계값을 바꾸면
+모든 지표가 바로 다시 계산되고, 운영값 대비 변화(%p)가 함께 표시됩니다.
+
+| 탭 | 내용 |
+|---|---|
+| 개요 | 탐지율·오탐·차단 지표, 일별 추가 인증·차단 건수(정상/공격), 공격 유형별 판정 |
+| 검토 큐 | 통과가 아닌 이벤트를 위험도 순으로. 판정 근거 한 줄 요약 포함 |
+| 놓친 공격 | 끝까지 통과한 공격과 그때의 로그인 위험도·세션 점수 |
+| 임계값 근거 | 시드 5개 스윕 그래프에 현재 슬라이더 위치와 3% 오탐 예산 표시 |
+| 실시간 체험 | 실시간 API와 같은 채점기에 로그인을 직접 넣어 보는 폼 |
+
+- "사용자 탐색 습관 있음"을 끄면 세션 확인이 기대는 가정을 없앤 데이터로 바뀝니다.
+- 검토 큐의 "정답(합성)" 열은 평가용입니다. 실서비스 로그에는 없습니다.
+
 ## 실행
 
 ```bash
@@ -113,6 +133,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m atoguard.pipeline   # 생성 → 학습 → 판정 → reports/shadow_report.md
 .venv/bin/python -m atoguard.sweep --rerun  # 시드 5개 임계값 스윕 → reports/threshold_sweep.*(약 1분)
 .venv/bin/uvicorn atoguard.api:app           # 실시간 점수 API
+.venv/bin/streamlit run dashboard.py         # 운영 대시보드
 .venv/bin/python -m pytest -q
 ```
 
