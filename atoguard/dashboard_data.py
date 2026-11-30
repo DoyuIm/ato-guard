@@ -32,6 +32,7 @@ def attack_breakdown(df: pd.DataFrame) -> pd.DataFrame:
     a = t[t.success & (t.label == 1)]
     out = pd.crosstab(a.attack_type.map(ATTACK_KO), a.decision.map(DECISION_KO))
     out["합계"] = out.sum(axis=1)
+    out.index.name, out.columns.name = "유형", None
     return out
 
 

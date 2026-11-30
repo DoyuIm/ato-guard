@@ -81,7 +81,8 @@ with tab_overview:
             alt.Chart(d).mark_bar().encode(
                 x=alt.X("day:T", title=None, axis=alt.Axis(format="%m/%d")),
                 y=alt.Y("sum(건수):Q", title="건수"),
-                color=alt.Color("판정:N", scale=alt.Scale(domain=list(COLORS), range=list(COLORS.values()))),
+                color=alt.Color("판정:N", scale=alt.Scale(domain=list(COLORS), range=list(COLORS.values())),
+                                legend=alt.Legend(orient="bottom", title=None, labelLimit=200)),
                 tooltip=["day:T", "who:N", "판정:N", "건수:Q"],
             ).facet(row=alt.Row("who:N", title=None, sort=["정상", "공격"])).resolve_scale(y="independent"),
             width="stretch")
