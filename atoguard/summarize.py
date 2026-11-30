@@ -2,7 +2,7 @@
 
 키는 환경 변수나 저장소 루트의 .env 파일에서 읽는다(.env.example 참고, .env는 git에 올라가지 않음).
   ANTHROPIC_API_KEY  Claude (모델: CLAUDE_MODEL, 기본 claude-opus-5-5)
-  GEMINI_API_KEY     Gemini (모델: GEMINI_MODEL, 기본 gemini-2.5-flash)
+  GEMINI_API_KEY     Gemini (모델: GEMINI_MODEL, 기본 gemini-3.5-flash)
   LLM_PROVIDER       auto(기본) | claude | gemini | template
 auto는 키가 있는 순서대로 Claude → Gemini를 시도하고, 앞이 실패하면(키 만료 등) 다음으로 넘어간다.
 모두 실패하면 이유를 경고로 남기고 템플릿 요약을 쓴다.
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -81,7 +82,7 @@ def providers() -> list[str]:
 
 def provider_label() -> str:
     names = {"claude": f"Claude ({os.environ.get('CLAUDE_MODEL', 'claude-opus-5-5')})",
-             "gemini": f"Gemini ({os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash')})"}
+             "gemini": f"Gemini ({os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash')})"}
     order = providers()
     return " → ".join(names[p] for p in order) + " → 템플릿" if order else "템플릿(LLM 키 없음)"
 
@@ -136,15 +137,23 @@ def _gemini(base: str) -> str | None:
     if not key:
         log.warning("GEMINI_API_KEY가 없습니다. 템플릿 요약을 씁니다.")
         return None
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
     req = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         data=json.dumps({"systemInstruction": {"parts": [{"text": SYSTEM}]},
                          "contents": [{"parts": [{"text": "근거: " + base}]}]}).encode(),
         headers={"Content-Type": "application/json", "x-goog-api-key": key})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = json.load(resp)
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    body = json.load(resp)
+                break
+            except urllib.error.HTTPError as e:
+                # 503(일시 과부하)·429(한도)는 잠깐 기다렸다가 다시 시도한다.
+                if e.code not in (429, 503) or attempt == 2:
+                    raise
+                time.sleep(2 * (attempt + 1))
         return body["candidates"][0]["content"]["parts"][0]["text"].strip() or None
     except urllib.error.HTTPError as e:
         if e.code in (400, 401, 403):
