@@ -115,7 +115,7 @@ def test_realtime_scorer_matches_batch_pipeline():
     from atoguard.pipeline import SPLIT
     from atoguard.service import Scorer
     batch = run(n_users=40, seed=3)
-    scorer = Scorer.bootstrap(40, 3)
+    scorer = Scorer.bootstrap(40, 3, shadow=True)  # 배치(섀도 모드)와 같은 학습 방식
     live, _ = generate(40, 3)
     window = (live.ts >= SPLIT) & (live.ts < SPLIT + pd.Timedelta(days=5))
     got = []
@@ -158,6 +158,79 @@ def test_api_endpoints():
         assert client.post("/v1/logins", json=normal | dict(ip_type="vpn")).status_code == 422
 
 
+def _known_login(n_users=40, seed=3):
+    """앞 30일 중 마지막 정상 성공 로그인 하나를 하루 뒤 시각으로 옮긴 이벤트."""
+    from atoguard.pipeline import SPLIT
+    df, bad_ips = generate(n_users, seed)
+    last = df[(df.ts < SPLIT) & df.success & (df.label == 0)].iloc[-1]
+    return _event(last) | dict(ts=last.ts + pd.Timedelta(days=1)), bad_ips
+
+
+def test_blocked_or_stepped_up_logins_do_not_become_habits():
+    """운영 모드: 막힌 공격자의 기기·국가가 평소 패턴이 되어 재시도가 통과하면 안 된다."""
+    from atoguard.service import Scorer
+    scorer = Scorer.bootstrap(40, 3)
+    normal, _ = _known_login()
+    attack = normal | dict(ip="91.2.3.4", ip_type="residential", country="RU", city="Moscow",
+                           lat=55.75, lon=37.62, device_id="atk", ua="pc")
+    for i in range(5):
+        v = scorer.login(attack | dict(ts=attack["ts"] + pd.Timedelta(minutes=i)))
+        assert v["decision"] != "allow"
+    # 섀도 모드(배치와 같음)는 판정과 상관없이 배워서 두 번째부터 통과한다: 차이를 고정해 둔다
+    shadow = Scorer.bootstrap(40, 3, shadow=True)
+    shadow.login(attack)
+    assert shadow.login(attack | dict(ts=attack["ts"] + pd.Timedelta(minutes=1)))["decision"] == "allow"
+
+
+def test_verified_step_up_is_learned_once():
+    from atoguard.service import Scorer
+    scorer = Scorer.bootstrap(40, 3)
+    normal, _ = _known_login()
+    trip = normal | dict(ip="223.1.2.3", country="JP", city="Tokyo", lat=35.68, lon=139.69,
+                         device_id="new_phone", ts=normal["ts"] + pd.Timedelta(days=1))
+    v = scorer.login(trip)
+    assert v["decision"] != "allow"
+    scorer.verified(v["login_id"])  # 사용자가 OTP를 통과함
+    again = scorer.login(trip | dict(ts=trip["ts"] + pd.Timedelta(hours=2)))
+    assert again["risk"] < v["risk"]
+
+
+def test_datacenter_ip_always_needs_step_up():
+    from atoguard.service import Scorer
+    scorer = Scorer.bootstrap(40, 3)
+    normal, _ = _known_login()
+    v = scorer.login(normal | dict(ip="45.9.9.9", ip_type="datacenter"))
+    assert v["decision"] in {"step_up", "block"} and "datacenter_ip" in v["rule_hits"]
+
+
+def test_api_rejects_bad_input_and_sessionless_calls():
+    from fastapi.testclient import TestClient
+    from atoguard.api import create_app
+    from atoguard.service import Scorer
+    normal, bad_ips = _known_login()
+    normal = normal | dict(ts=str(normal["ts"]))
+    with TestClient(create_app(Scorer.bootstrap(40, 3))) as client:
+        post = lambda body: client.post("/v1/logins", json=body)
+        for bad in (dict(lat=999), dict(lon=-200), dict(user_id=""), dict(ip="not-an-ip"),
+                    dict(country="Korea"), dict(device_id=""), dict(ts="2999-01-01T00:00:00")):
+            assert post(normal | bad).status_code == 422, bad
+        assert post(normal).status_code == 200
+        # 같은 계정의 마지막 시도보다 과거 시각
+        assert post(normal | dict(ts="2001-01-01T00:00:00")).status_code == 409
+        later = str(pd.Timestamp(normal["ts"]) + pd.Timedelta(minutes=5))
+        failed = post(normal | dict(ts=later, success=False)).json()
+        for path, body in (("action", dict(action="points_redeem")), ("verified", None)):
+            assert client.post(f"/v1/logins/{failed['login_id']}/{path}", json=body).status_code == 409
+        blocked = post(normal | dict(ts=later, ip=sorted(bad_ips)[0], ip_type="datacenter",
+                                     country="RU", city="Moscow", lat=55.75, lon=37.62,
+                                     device_id="atk", ua="pc")).json()
+        assert blocked["decision"] == "block"
+        assert client.post(f"/v1/logins/{blocked['login_id']}/action",
+                           json=dict(action="password_change")).status_code == 409
+        # 시간대가 붙은 시각도 받는다
+        assert post(normal | dict(ts="2026-09-01T00:00:00+09:00", user_id="u_new")).status_code == 200
+
+
 def test_dashboard_tables_follow_decisions():
     from atoguard.dashboard_data import attack_breakdown, missed_attacks, review_queue
     df = run(n_users=60, seed=3)
@@ -179,6 +252,33 @@ def test_dashboard_page_runs_and_slider_changes_metrics():
     before = at.metric[2].value  # 정상 로그인 추가 인증
     at.slider(key="t_login").set_value(0.90).run()
     assert not at.exception and at.metric[2].value != before
+
+
+def test_demo_presets_use_users_own_habits():
+    from atoguard.dashboard_data import demo_presets, usual_session
+    from atoguard.pipeline import SPLIT
+    df, _ = generate(40, 3)
+    p = demo_presets(df, "u0001")["평소 로그인"]
+    past = df[(df.ts < SPLIT) & (df.user_id == "u0001") & df.success & (df.label == 0)]
+    assert p["city"] == past.city.mode()[0] and p["device_id"] in set(past.device_id)
+    pages, secs = usual_session(df, "u0001")
+    assert pages >= 0 and secs > 0
+
+
+def test_dashboard_live_demo_is_repeatable_and_resets_on_preset_change():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "dashboard.py"), default_timeout=180).run()
+    submit = lambda: next(b for b in at.button if b.label == "로그인 판정").click().run()
+    preset = lambda: next(r for r in at.radio if r.label == "예시")
+    preset().set_value("해외 데이터센터").run()
+    submit()
+    first = at.info[0].value
+    preset().set_value("평소 로그인").run()
+    assert not at.info  # 예시를 바꾸면 이전 결과가 지워진다
+    preset().set_value("해외 데이터센터").run()
+    submit()
+    assert not at.exception and at.info[0].value == first  # 앞선 클릭이 결과를 바꾸지 않는다
 
 
 def test_llm_summary_falls_back_claude_then_gemini_then_template(monkeypatch):

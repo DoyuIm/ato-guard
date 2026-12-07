@@ -25,6 +25,10 @@ def decide(df: pd.DataFrame, step_up: float = STEP_UP, block: float = BLOCK,
     risk = np.maximum(df["rule_score"], df["model_score"])
     impossible = df["speed_kmh"] > IMPOSSIBLE_KMH
     risk = np.where(impossible, np.maximum(risk, step_up), risk)
+    # 데이터센터(클라우드·호스팅) IP 로그인은 사람 사용자에게 드물다. 기기·국가가 익숙해 보여도
+    # 최소 추가 인증을 받게 한다. VPN 사용자는 OTP 한 번이 비용이다(합성 데이터 정상 사용자에는 없음).
+    if "is_datacenter" in df:
+        risk = np.where(df["is_datacenter"] == 1, np.maximum(risk, step_up), risk)
     # 모델 점수만으로는 차단하지 않는다. 규칙 근거나 불가능한 이동이 같이 있어야 차단.
     hard_evidence = (df["rule_score"] > 0) | impossible
     decision = np.select([(risk >= block) & hard_evidence, risk >= step_up],

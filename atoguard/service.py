@@ -7,11 +7,19 @@
   login()          로그인 시점 판정
   sensitive_action() 비밀번호 변경·포인트 사용 같은 민감 행동 직전
   account_page()   계정·결제 페이지에 들어가는 순간(세션 2차 확인)
+  verified()       추가 인증을 통과했다고 알려 줌(그때 평소 패턴에 반영)
 판정은 매번 그 로그인에 대해 지금까지 아는 정보 전부로 decide()를 다시 돌린 결과라서,
 민감 행동과 계정 페이지 호출 순서가 바뀌어도 최종 판정은 같다.
+
+학습(평소 패턴 반영):
+  shadow=False(기본, 실제로 막는 운영): 로그인 시점에 통과한 로그인만 반영한다. 추가 인증을 받은
+    로그인은 verified()가 와야 반영하고, 차단된 로그인은 반영하지 않는다. 그래야 한 번 막힌
+    공격자의 기기·국가가 '평소 패턴'이 되어 재시도가 통과하는 일이 없다.
+  shadow=True(섀도 모드, 배치와 비교용): 판정과 상관없이 모두 반영한다. 배치 파이프라인과 같다.
 """
 from __future__ import annotations
 
+import copy
 import threading
 import uuid
 from collections import OrderedDict
@@ -31,7 +39,9 @@ MAX_OPEN_LOGINS = 100_000  # 메모리에 들고 있는 최근 로그인 수(오
 
 
 class Scorer:
-    def __init__(self, bad_ips: set[str], login_model: AnomalyModel, session_model: AnomalyModel):
+    def __init__(self, bad_ips: set[str], login_model: AnomalyModel, session_model: AnomalyModel,
+                 shadow: bool = False):
+        self.shadow = shadow
         self.rules = RuleState(bad_ips)
         self.features = FeatureState()
         self.sessions = SessionState()
@@ -40,13 +50,14 @@ class Scorer:
         self._lock = threading.Lock()
 
     @classmethod
-    def fit(cls, history: pd.DataFrame, bad_ips: set[str], seed: int = 7) -> "Scorer":
+    def fit(cls, history: pd.DataFrame, bad_ips: set[str], seed: int = 7,
+            shadow: bool = False) -> "Scorer":
         """시간순 과거 로그로 상태(사용자 평소 패턴, IP 최근 기록)를 채우고 모델을 학습한다.
 
         history에는 로그인 열과 세션 열(visited_account, pages_before_account,
         secs_to_account)이 있어야 한다. 라벨은 쓰지 않는다.
         """
-        scorer = cls(bad_ips, None, None)
+        scorer = cls(bad_ips, None, None, shadow=True)
         rows = []
         for r in history.itertuples(index=False):
             f = scorer._observe_login(r)
@@ -55,13 +66,24 @@ class Scorer:
             rows.append(f | dict(success=r.success, visited_account=r.visited_account))
         train = pd.DataFrame(rows)
         scorer.login_model, scorer.session_model = fit_models(train[train.success], seed)
+        scorer.shadow = shadow  # 과거 로그는 전부 반영해 두고, 이후 동작 방식만 정한다
         return scorer
 
     @classmethod
-    def bootstrap(cls, n_users: int = 500, seed: int = 7) -> "Scorer":
+    def bootstrap(cls, n_users: int = 500, seed: int = 7, shadow: bool = False) -> "Scorer":
         """합성 데이터 앞 30일로 준비한 채점기. 실서비스라면 로그 저장소의 과거 로그로 fit()한다."""
         df, bad_ips = generate(n_users, seed)
-        return cls.fit(df[df.ts < SPLIT], bad_ips, seed)
+        return cls.fit(df[df.ts < SPLIT], bad_ips, seed, shadow)
+
+    def clone(self) -> "Scorer":
+        """상태(평소 패턴·IP 기록)는 복사하고 모델은 공유하는 사본. 체험용으로 원본을 오염시키지 않는다."""
+        with self._lock:
+            other = Scorer(self.rules.bad_ips, self.login_model, self.session_model, self.shadow)
+            other.rules = copy.deepcopy(self.rules)
+            other.features = copy.deepcopy(self.features)
+            other.sessions = copy.deepcopy(self.sessions)
+            other._logins = copy.deepcopy(self._logins)
+        return other
 
     def _observe_login(self, r) -> dict:
         score, hits = self.rules.update(r.ts, r.ip, r.user_id, r.success, r.ip_type)
@@ -70,36 +92,70 @@ class Scorer:
     # ---- 실시간 호출 ----
 
     def login(self, event: dict) -> dict:
-        """event: user_id, ip, ip_type, country, city, lat, lon, device_id, ua, success, ts(선택)."""
+        """event: user_id, ip, ip_type, country, city, lat, lon, device_id, ua, success, ts(선택).
+
+        같은 사용자의 이전 시도보다 과거 시각이면 ValueError(순서가 뒤집힌 이벤트는 받지 않는다).
+        """
         ev = dict(event)
         ev["ts"] = pd.Timestamp(ev.get("ts") or pd.Timestamp.now())
+        r = SimpleNamespace(**ev)
         with self._lock:
-            f = self._observe_login(SimpleNamespace(**ev))
-        rec = ev | f | dict(action="none", session_score=float("nan"))
-        rec["model_score"] = float(self.login_model.score(pd.DataFrame([rec]))[0])
-        login_id = uuid.uuid4().hex
-        with self._lock:
+            last = self.features.last_seen(r.user_id)
+            if last is not None and r.ts < last:
+                raise ValueError(f"이 계정의 마지막 시도({last})보다 이전 시각의 이벤트입니다.")
+            score, hits = self.rules.update(r.ts, r.ip, r.user_id, r.success, r.ip_type)
+            f = self.features.features(r) | dict(rule_score=score, rule_hits=hits)
+            rec = ev | f | dict(action="none", session_score=float("nan"), learned=False)
+            rec["model_score"] = float(self.login_model.score(pd.DataFrame([rec]))[0])
+            verdict_row = R.decide(pd.DataFrame([rec])).iloc[0]
+            self.features.record_attempt(r)
+            if r.success and (self.shadow or verdict_row.login_decision == "allow"):
+                self.features.learn(r)
+                rec["learned"] = True
+            login_id = uuid.uuid4().hex
             self._logins[login_id] = rec
             while len(self._logins) > MAX_OPEN_LOGINS:
                 self._logins.popitem(last=False)
+        return self._judge(login_id, rec)
+
+    def verified(self, login_id: str) -> dict:
+        """추가 인증(OTP 등)을 통과한 로그인. 이때 평소 패턴에 반영한다(이미 반영했으면 그대로)."""
+        rec = self._get(login_id)
+        self._require_session(rec)
+        with self._lock:
+            if not rec["learned"]:
+                self.features.learn(SimpleNamespace(**rec))
+                rec["learned"] = True
         return self._judge(login_id, rec)
 
     def sensitive_action(self, login_id: str, action: str) -> dict:
         if action not in R.SENSITIVE_ACTIONS:
             raise ValueError(f"민감 행동이 아님: {action}")
         rec = self._get(login_id)
+        self._require_session(rec)
         rec["action"] = action
         return self._judge(login_id, rec)
 
     def account_page(self, login_id: str, pages_before: int, secs: float) -> dict:
         rec = self._get(login_id)
-        if not rec["success"]:
-            raise ValueError("실패한 로그인에는 세션이 없음")
+        self._require_session(rec)
         with self._lock:
-            s = self.sessions.update(rec["user_id"], pages_before, secs)
+            s = self.sessions.features(rec["user_id"], pages_before, secs)
         rec |= s | dict(pages_before_account=pages_before, secs_to_account=secs)
         rec["session_score"] = float(self.session_model.score(pd.DataFrame([rec]))[0])
-        return self._judge(login_id, rec)
+        out = self._judge(login_id, rec)
+        # 세션 습관도 통과한 세션만 반영한다(섀도 모드는 전부).
+        if self.shadow or (rec["learned"] and out["decision"] == "allow"):
+            with self._lock:
+                self.sessions.learn(rec["user_id"], pages_before, secs)
+        return out
+
+    def _require_session(self, rec: dict) -> None:
+        """로그인 뒤 단계(민감 행동·계정 페이지·인증 통과)는 세션이 있는 로그인에서만 부를 수 있다."""
+        if not rec["success"]:
+            raise ValueError("실패한 로그인에는 세션이 없습니다.")
+        if not self.shadow and rec.get("decision") == "block":
+            raise ValueError("차단된 로그인에는 세션이 없습니다.")
 
     def _get(self, login_id: str) -> dict:
         with self._lock:
