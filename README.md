@@ -1,5 +1,7 @@
 # ATO Guard
 
+[![CI](https://github.com/DoyuIm/ato-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/DoyuIm/ato-guard/actions/workflows/ci.yml)
+
 로그인 계정 탈취(Account Takeover)와 회원가입 봇·프로모션 어뷰징을 **규칙 + 이상 탐지 모델 + 위험도별 대응**으로
 막는 보안 파이프라인 PoC입니다. 실서비스 로그 대신 합성 로그(사용자 500명, 60일)로 섀도 모드까지 검증합니다.
 
@@ -187,6 +189,18 @@ curl -X POST localhost:8000/v1/logins -H 'content-type: application/json' -d '{"
 - 검토 큐의 "정답(합성)" 열은 평가용입니다. 실서비스 로그에는 없습니다.
 
 ## 실행
+
+### Docker로 바로 띄우기
+
+```bash
+docker compose up --build   # API http://localhost:8000/docs · 대시보드 http://localhost:8501
+```
+
+- 파이썬 환경 없이 API와 대시보드가 함께 뜹니다. API는 시작할 때 합성 데이터로 채점기를 준비합니다(수 초).
+- LLM 요약 키는 선택입니다. `.env`가 있으면 대시보드가 읽고, 없으면 템플릿 요약으로 동작합니다. 키는 이미지에 들어가지 않습니다.
+- GitHub Actions가 푸시마다 테스트를 돌리고, 이미지를 빌드해 API에 로그인 하나를 넣어 판정이 나오는지 확인합니다.
+
+### 로컬 파이썬
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt

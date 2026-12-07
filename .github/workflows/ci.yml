@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # API 키 없이 돌린다: 요약은 템플릿으로 떨어지고 테스트는 외부 호출을 하지 않는다.
+      - run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ato-guard .
+      - name: API가 뜨고 로그인 이벤트를 채점하는지 확인
+        run: |
+          docker run -d --name api -p 8000:8000 -e ATO_USERS=100 ato-guard
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8000/docs >/dev/null && break; sleep 2; done
+          curl -sf http://127.0.0.1:8000/docs >/dev/null || (docker logs api; exit 1)
+          curl -sf -X POST http://127.0.0.1:8000/v1/logins -H 'content-type: application/json' \
+            -d '{"user_id":"u0001","ip":"203.0.113.9","ip_type":"datacenter","country":"RU","city":"Moscow","lat":55.75,"lon":37.6,"device_id":"dev-new-1","ua":"pc","success":true}' \
+            | tee /dev/stderr | grep -q '"decision"'

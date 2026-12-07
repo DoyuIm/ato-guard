@@ -1,0 +1,20 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      ATO_USERS: ${ATO_USERS:-500}
+      ATO_SEED: ${ATO_SEED:-7}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8000/docs"]
+      interval: 10s
+      retries: 12
+
+  dashboard:
+    build: .
+    command: ["streamlit", "run", "dashboard.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+    ports: ["8501:8501"]
+    # LLM 요약 키는 선택. .env가 없으면 템플릿 요약으로 동작한다.
+    env_file:
+      - path: .env
+        required: false
