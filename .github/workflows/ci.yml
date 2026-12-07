@@ -16,7 +16,7 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       # API 키 없이 돌린다: 요약은 템플릿으로 떨어지고 테스트는 외부 호출을 하지 않는다.
-      - run: pytest -q
+      - run: python -m pytest -q
 
   docker:
     runs-on: ubuntu-latest
