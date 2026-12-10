@@ -358,3 +358,80 @@ def test_signup_end_to_end():
     from atoguard.signup.detect import evaluate, run
     res = evaluate(run(seed=7))
     assert res["attack_stopped"] > 0.9 and res["normal_verify"] < 0.06 and res["normal_block"] < 0.01
+
+
+def _signup_event(r):
+    return dict(email=r.email, ip=r.ip, ip_type=r.ip_type, country=r.country, device_id=r.device_id,
+                form_secs=float(r.form_secs), input_events=int(r.input_events),
+                referral_code=r.referral_code, ts=r.ts)
+
+
+def test_realtime_signup_scorer_matches_batch():
+    import numpy as np
+    from atoguard.pipeline import SPLIT
+    from atoguard.signup.detect import run
+    from atoguard.signup.generate import generate as gen_signups
+    from atoguard.signup.service import SignupScorer
+    batch, live = run(seed=11), gen_signups(11)
+    scorer = SignupScorer.bootstrap(11)
+    window = (live.ts >= SPLIT) & (live.ts < SPLIT + pd.Timedelta(days=7))
+    got = []
+    for r in live[window].itertuples(index=False):
+        v = scorer.signup(_signup_event(r))
+        if not np.isnan(r.redeem_hours) and v["decision"] != "block":
+            v = scorer.reward(v["signup_id"], r.ts + pd.Timedelta(hours=r.redeem_hours))
+        got.append((v["decision"], bool(v["reward_hold"]), v["model_score"]))
+    want = batch[window.values]
+    assert [g[0] for g in got] == list(want.decision)
+    assert [g[1] for g in got] == list(want.reward_hold)
+    assert np.allclose([g[2] for g in got], want.model_score)
+
+
+def test_signup_api_endpoints():
+    from fastapi.testclient import TestClient
+    from atoguard.api import create_app
+    from atoguard.dashboard_data import signup_presets
+    from atoguard.service import Scorer
+    from atoguard.signup.generate import generate as gen_signups
+    from atoguard.signup.service import SignupScorer
+    p = {k: v | dict(ts=str(v["ts"])) for k, v in signup_presets(gen_signups(7)).items()}
+    with TestClient(create_app(Scorer.bootstrap(40, 3), SignupScorer.bootstrap(7))) as client:
+        post = lambda body: client.post("/v1/signups", json=body)
+        ok = post(p["정상 가입"]).json()
+        assert ok["decision"] == "allow" and ok["reward_hold"] is None
+        later = lambda h: str(pd.Timestamp(p["정상 가입"]["ts"]) + pd.Timedelta(hours=h))
+        r = client.post(f"/v1/signups/{ok['signup_id']}/reward", json=dict(ts=later(0.5))).json()
+        assert r["reward_hold"] is False  # 위험도 낮으면 바로 써도 지급
+        bot = post(p["쉬운 봇"] | dict(ts=later(0.1))).json()
+        assert bot["decision"] == "block" and "disposable_email" in bot["rule_hits"]
+        assert client.post(f"/v1/signups/{bot['signup_id']}/reward", json=dict(ts=later(0.5))).status_code == 409
+        # 데이터센터 IP(중간 규칙, 위험도 0.7 이상)로 가입하고 30분 만에 포인트 사용 → 보류
+        mid = post(p["정상 가입"] | dict(email="choiyuna77@gmail.com", ip="45.77.1.2",
+                                      ip_type="datacenter", device_id="pc_9", ts=later(0.2))).json()
+        assert mid["decision"] != "block"
+        held = client.post(f"/v1/signups/{mid['signup_id']}/reward", json=dict(ts=later(0.7))).json()
+        assert held["reward_hold"] is True
+        assert client.post("/v1/signups/nope/reward", json={}).status_code == 404
+        assert post(p["정상 가입"] | dict(ts="2001-01-01T00:00:00")).status_code == 409  # 시간 역순
+        for bad in (dict(email="no-at-sign"), dict(ip="1.2.3"), dict(form_secs=-1), dict(device_id=""),
+                    dict(ts="2999-01-01T00:00:00")):
+            assert post(p["정상 가입"] | bad).status_code == 422, bad
+
+
+def test_dashboard_signup_tab_demo_and_campaign():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "dashboard.py"), default_timeout=180).run()
+    next(r for r in at.radio if r.label == "가입 예시").set_value("쉬운 봇").run()
+    next(b for b in at.button if b.label == "가입 판정").click().run()
+    assert not at.exception and any("[block]" in i.value for i in at.info)
+    # 중간 위험 가입이 30분 만에 포인트를 쓰면 보류
+    next(r for r in at.radio if r.label == "가입 예시").set_value("데이터센터 IP").run()
+    next(b for b in at.button if b.label == "가입 판정").click().run()
+    next(n for n in at.number_input if n.label.startswith("가입 몇 시간")).set_value(0.5).run()
+    next(b for b in at.button if b.label == "포인트 사용 판정").click().run()
+    assert any("지급 보류" in m.value for m in at.markdown)
+    next(s for s in at.selectbox if s.label == "시드").set_value(11).run()
+    assert not at.info  # 시드를 바꾸면 체험 결과가 지워진다
+    next(b for b in at.button if b.label == "40건 재생").click().run()
+    assert not at.exception and any("40건 중 통과" in m.value for m in at.markdown)

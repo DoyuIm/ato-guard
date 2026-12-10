@@ -11,11 +11,15 @@ import pandas as pd
 import streamlit as st
 
 from atoguard import risk as R
-from atoguard.dashboard_data import (DECISION_KO, attack_breakdown, daily_alerts, demo_presets,
-                                     missed_attacks, review_queue, usual_session)
+from atoguard.dashboard_data import (DECISION_KO, SIGNUP_KO, attack_breakdown, daily_alerts,
+                                     demo_presets, hard_bot_campaign, missed_attacks, review_queue,
+                                     signup_breakdown, signup_presets, signup_review, usual_session)
 from atoguard.generate import generate
 from atoguard.pipeline import evaluate, run
 from atoguard.service import Scorer
+from atoguard.signup import detect as SD
+from atoguard.signup.generate import generate as generate_signups
+from atoguard.signup.service import SignupScorer
 
 st.set_page_config(page_title="ATO Guard", layout="wide")
 
@@ -33,15 +37,36 @@ def raw(seed: int) -> pd.DataFrame:
     return generate(seed=seed)[0]
 
 
+@st.cache_data(show_spinner="합성 가입 로그 판정 중…")
+def signups_scored(seed: int) -> pd.DataFrame:
+    return SD.run(seed)
+
+
+@st.cache_data(show_spinner=False)
+def signups_raw(seed: int) -> pd.DataFrame:
+    return generate_signups(seed)
+
+
+@st.cache_resource(show_spinner="가입 채점기 준비 중…")
+def signup_scorer(seed: int) -> SignupScorer:
+    return SignupScorer.bootstrap(seed)
+
+
 @st.cache_resource(show_spinner="실시간 채점기 준비 중…")
 def scorer(seed: int) -> Scorer:
     return Scorer.bootstrap(seed=seed)
 
 
 # ---- 사이드바: 데이터와 임계값 ----
+def _clear_demos():
+    """시드가 바뀌면 이전 시드로 낸 체험 결과를 지운다."""
+    for k in ("verdict", "session_verdict", "demo", "s_verdict", "s_reward", "s_demo"):
+        st.session_state.pop(k, None)
+
+
 with st.sidebar:
     st.header("설정")
-    seed = st.selectbox("시드", [7, 11, 23, 42, 99], help="합성 데이터 난수 시드")
+    seed = st.selectbox("시드", [7, 11, 23, 42, 99], help="합성 데이터 난수 시드", on_change=_clear_demos)
     nav_habit = st.toggle("사용자 탐색 습관 있음", True,
                           help="끄면 세션 확인이 기대는 가정(사용자마다 탐색 습관이 일정)을 없앤 데이터")
     st.subheader("임계값")
@@ -75,8 +100,8 @@ for col, key, label, inverse in (
 st.caption(f"성공한 공격 로그인 {res['attack_logins']}건 · 정상 로그인 {res['normal_logins']:,}건 · "
            f"스터핑 시도 {res['stuffing_attempts']:,}건 중 {res['stuffing_blocked_rate']:.1%} 차단")
 
-tab_overview, tab_queue, tab_missed, tab_sweep, tab_live = st.tabs(
-    ["개요", "검토 큐", "놓친 공격", "임계값 근거", "실시간 체험"])
+tab_overview, tab_queue, tab_missed, tab_sweep, tab_live, tab_signup = st.tabs(
+    ["개요", "검토 큐", "놓친 공격", "임계값 근거", "실시간 체험", "회원가입"])
 
 with tab_overview:
     left, right = st.columns([3, 2])
@@ -230,3 +255,96 @@ with tab_live:
                             f"{sv['session_score']:.3f} {'≥' if caught else '<'} 기준 {R.SESSION_STEP_UP:.2f}")
                 st.caption("세션 점수는 이 사용자의 평소 탐색 습관(계정 페이지까지 본 페이지 수·걸린 시간)과 "
                            "얼마나 다른지입니다. 기준 이상이면 세션 2차 인증을 요구합니다.")
+
+with tab_signup:
+    st.subheader("회원가입 봇·어뷰징")
+    st.caption("합성 가입 로그(60일) 중 뒤 30일. 시드는 사이드바 값을 쓰고, 임계값은 운영값으로 고정입니다 "
+               f"(추가 인증 {SD.VERIFY}, 차단 {SD.BLOCK}, 포인트 보류: 위험도 {SD.HOLD_RISK} 이상이면서 "
+               f"가입 {SD.HOLD_HOURS:.0f}시간 안에 사용).")
+    sdf = signups_scored(seed)
+    sres = SD.evaluate(sdf)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("공격 막은 비율", f"{sres['attack_stopped']:.1%}", help="가입 시점 추가 인증·차단 또는 포인트 지급 보류")
+    m2.metric("정상 가입 추가 인증", f"{sres['normal_verify']:.1%}")
+    m3.metric("정상 가입 차단", f"{sres['normal_block']:.2%}")
+    m4.metric("정상 포인트 보류", f"{sres['normal_hold']:.1%}", help="포인트를 쓴 정상 가입 중")
+    st.caption(f"공격 가입 {sres['attack']:,}건 · 정상 가입 {sres['normal']:,}건 · "
+               f"정상 추가 인증 중 가입 급증 때문 {sres['normal_surge_verify']:.1%}")
+    st.dataframe(signup_breakdown(sdf), width="stretch",
+                 column_config={"가입 시점에 막음": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1),
+                                "포인트 보류 포함": st.column_config.ProgressColumn(format="percent", min_value=0, max_value=1)})
+    st.caption("작업장은 사람이 사람 속도로 가입해 가입 시점 신호가 약합니다. 가입 직후 포인트를 쓰는 경향이 강해 "
+               "포인트 지급 시점의 2차 확인이 효과가 큽니다.")
+
+    with st.expander(f"검토 목록 ({len(signup_review(sdf)):,}건, 위험도 높은 순)"):
+        st.dataframe(signup_review(sdf), width="stretch", hide_index=True, height=360,
+                     column_config={"시각": st.column_config.DatetimeColumn(format="MM/DD HH:mm"),
+                                    "위험도": st.column_config.NumberColumn(format="%.4f"),
+                                    "근거": st.column_config.TextColumn(width="large")})
+
+    st.markdown("#### 실시간 가입 체험")
+    st.caption("`atoguard.signup.service.SignupScorer`(API `/v1/signups`와 같은 채점기)를 부릅니다. "
+               "판정마다 준비된 채점기의 사본을 쓰므로 앞선 클릭이 결과를 바꾸지 않습니다.")
+    spresets = signup_presets(signups_raw(seed))
+
+    def _reset_signup():
+        for k in ("s_verdict", "s_reward", "s_demo"):
+            st.session_state.pop(k, None)
+
+    sname = st.radio("가입 예시", list(spresets), horizontal=True, on_change=_reset_signup)
+    sp = spresets[sname]
+    with st.form("signup"):
+        a, b, c3 = st.columns(3)
+        k = f"su_{seed}_{sname}_"
+        ip_types = ["mobile", "residential", "datacenter"]
+        sev = dict(email=a.text_input("메일", sp["email"], key=k + "email"),
+                   ip=b.text_input("IP", sp["ip"], key=k + "ip"),
+                   ip_type=c3.selectbox("IP 종류", ip_types, ip_types.index(sp["ip_type"]), key=k + "ipt"),
+                   device_id=a.text_input("기기 ID", sp["device_id"], key=k + "dev"),
+                   form_secs=b.number_input("양식 작성 초", 0.0, 3600.0, sp["form_secs"], key=k + "secs"),
+                   input_events=c3.number_input("입력 이벤트 수", 0, 1000, sp["input_events"], key=k + "inp"),
+                   referral_code=a.text_input("추천 코드", sp["referral_code"], key=k + "ref"),
+                   country="KR", ts=sp["ts"])
+        st.caption(f"가입 시각: {sp['ts']:%Y-%m-%d %H:%M} (앞 30일 마지막 가입 1시간 뒤)")
+        if st.form_submit_button("가입 판정"):
+            try:
+                demo = signup_scorer(seed).clone()
+                st.session_state.update(s_demo=demo, s_verdict=demo.signup(sev))
+                st.session_state.pop("s_reward", None)
+            except (ValueError, KeyError) as e:
+                st.error(f"입력을 확인해 주세요: {e}")
+    sv = st.session_state.get("s_verdict")
+    if sv:
+        st.markdown(f"**가입 시점: {SIGNUP_KO[sv['decision']]}** · 위험도 {sv['risk']:.4f}")
+        st.info(sv["summary"])
+        if sv["decision"] != "block":
+            hours = st.number_input("가입 몇 시간 뒤 웰컴 포인트를 쓰나요?", 0.0, 720.0, 0.5, step=0.5)
+            if st.button("포인트 사용 판정"):
+                st.session_state.s_reward = st.session_state.s_demo.clone().reward(
+                    sv["signup_id"], sp["ts"] + pd.Timedelta(hours=hours))
+            rv = st.session_state.get("s_reward")
+            if rv:
+                st.markdown(f"**포인트 사용: {'지급 보류·검토' if rv['reward_hold'] else '지급'}** · "
+                            f"가입 위험도 {rv['risk']:.3f} (보류 기준 {SD.HOLD_RISK}), "
+                            f"가입 {rv['redeem_hours']:.1f}시간 뒤 (기준 {SD.HOLD_HOURS:.0f}시간 안)")
+
+    st.markdown("#### 어려운 봇 몰아치기")
+    st.caption("주거용 IP·매번 다른 기기·사람 속도·흔한 이름 메일로 가입하는 봇 40건을 1시간 동안 넣습니다. "
+               f"한 건씩은 사람과 구분되지 않지만, 사이트 전체 가입이 시간당 {SD.SURGE_PER_HOUR}건을 넘으면 "
+               "그때부터 모두 추가 인증을 받습니다. 며칠에 걸쳐 조금씩 들어오는 봇은 이 방식으로 잡히지 않습니다.")
+    if st.button("40건 재생"):
+        st.session_state[f"campaign_{seed}"] = hard_bot_campaign(signup_scorer(seed).clone(),
+                                                      spresets["정상 가입"]["ts"])
+    camp = st.session_state.get(f"campaign_{seed}")
+    if camp is not None:
+        passed = (camp["판정"] == "통과").sum()
+        first = camp.loc[camp["판정"] != "통과", "순서"].min()
+        st.markdown(f"**40건 중 통과 {passed}건** · 추가 인증·차단 {40 - passed}건(처음 걸린 건 {first}번째)"
+                    if pd.notna(first) else "**40건 모두 통과**")
+        chart = alt.Chart(camp).mark_bar().encode(
+            x=alt.X("순서:O", title="가입 순서"), y=alt.Y("위험도:Q", scale=alt.Scale(domain=[0, 1])),
+            color=alt.Color("판정:N", scale=alt.Scale(domain=list(SIGNUP_KO.values()),
+                                                     range=["#9aa0a6", "#e8890c", "#d1453b"]),
+                            legend=alt.Legend(orient="bottom")),
+            tooltip=["순서", "판정", "위험도", "걸린 규칙"])
+        st.altair_chart(chart.properties(height=220), width="stretch")

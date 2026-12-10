@@ -42,33 +42,46 @@ def _window(q: deque, ts, width):
     return q
 
 
-def build_signup_features(df: pd.DataFrame) -> pd.DataFrame:
-    """시간순 가입 df에 SIGNUP_FEATURES를 붙인다. 과거 가입만 본다."""
-    by_ip, by_subnet, by_stem, by_ref = (defaultdict(deque) for _ in range(4))
-    site: deque = deque()
-    devices: dict[str, int] = defaultdict(int)
-    out = []
-    for r in df.itertuples(index=False):
+class SignupState:
+    """IP·서브넷·메일 이름·추천 코드·기기·사이트 전체의 최근 가입 기록을 들고 가입을 하나씩 처리한다.
+
+    배치와 실시간 API가 같이 쓴다. 로그인과 달리 '평소 패턴'을 배우지 않고 시도 횟수만 세므로,
+    차단된 가입도 그대로 센다(막힌 시도가 많을수록 더 엄격해질 뿐 느슨해지지 않는다).
+    """
+
+    def __init__(self):
+        self.by_ip, self.by_subnet, self.by_stem, self.by_ref = (defaultdict(deque) for _ in range(4))
+        self.site: deque = deque()
+        self.devices: dict[str, int] = defaultdict(int)
+
+    def update(self, r) -> dict:
+        """r: ts, email, ip, ip_type, device_id, form_secs, input_events, referral_code 속성을 가진 가입."""
         local, domain = r.email.split("@")
         stem = re.sub(r"[^a-z]", "", local.lower())
         subnet = r.ip.rsplit(".", 1)[0]
-        ip_q = _window(by_ip[r.ip], r.ts, pd.Timedelta(hours=24))
-        sub_q = _window(by_subnet[subnet], r.ts, pd.Timedelta(hours=1))
-        stem_q = _window(by_stem[stem], r.ts, pd.Timedelta(hours=1))
-        ref_q = _window(by_ref[r.referral_code], r.ts, pd.Timedelta(days=3)) if r.referral_code else deque()
-        site_q = _window(site, r.ts, pd.Timedelta(hours=1))
-        out.append(dict(
+        ip_q = _window(self.by_ip[r.ip], r.ts, pd.Timedelta(hours=24))
+        sub_q = _window(self.by_subnet[subnet], r.ts, pd.Timedelta(hours=1))
+        stem_q = _window(self.by_stem[stem], r.ts, pd.Timedelta(hours=1))
+        ref_q = _window(self.by_ref[r.referral_code], r.ts, pd.Timedelta(days=3)) if r.referral_code else deque()
+        site_q = _window(self.site, r.ts, pd.Timedelta(hours=1))
+        f = dict(
             form_secs_log=math.log1p(r.form_secs), inputs_log=math.log1p(r.input_events),
             email_digits=sum(ch.isdigit() for ch in local), disposable=int(domain in DISPOSABLE),
             is_datacenter=int(r.ip_type == "datacenter"), ip_signups_24h=len(ip_q),
-            subnet_signups_1h=len(sub_q), device_accounts=devices[r.device_id],
-            stem_recent_1h=len(stem_q), referral_uses_3d=len(ref_q), site_signups_1h=len(site_q)))
+            subnet_signups_1h=len(sub_q), device_accounts=self.devices[r.device_id],
+            stem_recent_1h=len(stem_q), referral_uses_3d=len(ref_q), site_signups_1h=len(site_q))
         for q in (ip_q, sub_q, stem_q, site_q):
             q.append((r.ts,))
         if r.referral_code:
             ref_q.append((r.ts,))
-            by_ref[r.referral_code] = ref_q
-        devices[r.device_id] += 1
+        self.devices[r.device_id] += 1
+        return f
+
+
+def build_signup_features(df: pd.DataFrame) -> pd.DataFrame:
+    """시간순 가입 df에 SIGNUP_FEATURES를 붙인다. 과거 가입만 본다."""
+    state = SignupState()
+    out = [state.update(r) for r in df.itertuples(index=False)]
     return pd.concat([df, pd.DataFrame(out, index=df.index)], axis=1)
 
 
