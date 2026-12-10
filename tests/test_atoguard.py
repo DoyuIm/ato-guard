@@ -435,3 +435,40 @@ def test_dashboard_signup_tab_demo_and_campaign():
     assert not at.info  # 시드를 바꾸면 체험 결과가 지워진다
     next(b for b in at.button if b.label == "40건 재생").click().run()
     assert not at.exception and any("40건 중 통과" in m.value for m in at.markdown)
+
+
+def test_api_key_required_when_configured():
+    from fastapi.testclient import TestClient
+    from atoguard.api import create_app
+    from atoguard.service import Scorer
+    from atoguard.signup.service import SignupScorer
+    normal, _ = _known_login()
+    normal = normal | dict(ts=str(normal["ts"]))
+    app = create_app(Scorer.bootstrap(40, 3), SignupScorer.bootstrap(7), api_key="s3cret-test-key")
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200  # 호스트 상태 확인은 키 없이
+        assert client.post("/v1/logins", json=normal).status_code == 401
+        assert client.post("/v1/logins", json=normal, headers={"X-API-Key": "wrong"}).status_code == 401
+        assert client.post("/v1/signups/x/reward", json={}).status_code == 401  # 존재 여부도 안 알려 줌
+        ok = client.post("/v1/logins", json=normal, headers={"X-API-Key": "s3cret-test-key"})
+        assert ok.status_code == 200
+
+
+def test_redteam_runs_against_app_and_reports_known_limits():
+    """적대적 테스트를 앱 안에서 그대로 돌린다. 쉬운 공격은 막고, 알려진 한계(5b, 느린 가입 봇)는 통과한다."""
+    from fastapi.testclient import TestClient
+    from atoguard import redteam as RT
+    from atoguard.api import create_app
+    from atoguard.service import Scorer
+    from atoguard.signup.service import SignupScorer
+    app = create_app(Scorer.bootstrap(500, 7), SignupScorer.bootstrap(7), api_key="k")
+    with TestClient(app, headers={"X-API-Key": "k"}) as http:
+        client = RT.Client("http://testserver", None)
+        client.http = http
+        logins, signups = RT.run(client, 500, 7, rng_seed=1, log=lambda *_: None)
+    s = RT.summarize(logins, signups).set_index("시나리오")
+    rate = lambda sc, kind: s[s.대상 == kind].loc[sc, "막은_비율"]
+    assert rate("1 크리덴셜 스터핑", "스터핑") == 1 and rate("2 표적 탈취", "표적 탈취") == 1
+    assert rate("3 봇 가입 몰아치기", "쉬운 봇") == 1
+    assert rate("정상", "정상 로그인") < 0.05 and rate("정상", "정상 가입") < 0.15
+    assert rate("5b 위조 기기 + 세션 흉내", "위조 기기 + 세션 흉내") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것

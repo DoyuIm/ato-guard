@@ -1,0 +1,38 @@
+# Fly.io 배포 설정 (실시간 점수 API)
+#
+# 앱 이름은 Fly 전체에서 유일해야 합니다. 아래 app 값을 바꾸거나, 명령마다 -a <이름>을 붙이세요.
+# 배포 순서는 docs/deploy.md 참고.
+#
+# 주의: 채점기는 상태(사용자 평소 패턴, IP별 최근 시도)를 프로세스 메모리에 둡니다.
+#   - 머신은 반드시 1대여야 합니다(fly deploy --ha=false). 2대면 요청이 나뉘어 IP 급증 규칙 등이 절반씩만 셉니다.
+#   - 머신이 멈췄다 다시 켜지면 상태가 합성 데이터 앞 30일로 초기화됩니다(PoC 한계, README 참고).
+
+app = "ato-guard-demo"
+primary_region = "nrt"  # 도쿄. 한국에서 가장 가까운 리전
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  ATO_SEED = "7"
+  ATO_USERS = "500"
+  # ATO_API_KEY는 여기에 쓰지 말고 `fly secrets set`으로 넣습니다(이 파일은 공개 저장소에 있음).
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"   # 트래픽이 없으면 멈춰 비용을 아낌. 다시 켜지면 상태 초기화
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "40s"  # 시작할 때 합성 데이터로 채점기를 준비하는 시간
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/health"
+    headers = { X-Forwarded-Proto = "https" }
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"  # 컨테이너에서 시작 직후 약 450MB. 512MB면 요청이 쌓일 때 메모리 부족 위험

@@ -6,13 +6,15 @@
 """
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from .service import Scorer
@@ -125,7 +127,24 @@ class SignupVerdict(BaseModel):
     summary: str
 
 
-def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None = None) -> FastAPI:
+def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None = None,
+               api_key: str | None = None) -> FastAPI:
+    """api_key(없으면 환경변수 ATO_API_KEY)가 있으면 /v1/* 호출에 X-API-Key 헤더를 요구한다.
+
+    /health는 호스트의 상태 확인용으로 열어 둔다. 키가 없으면 인증 없이 동작한다(로컬 개발 전용).
+    """
+    key = api_key if api_key is not None else os.environ.get("ATO_API_KEY", "")
+    if not key:
+        logging.getLogger(__name__).warning(
+            "ATO_API_KEY가 없어 인증 없이 동작합니다. 공개 배포 전에 반드시 설정하세요.")
+
+    def require_key(x_api_key: str = Header("", description="ATO_API_KEY와 같은 값")):
+        # 길이·내용과 상관없이 같은 시간에 비교한다(타이밍으로 키를 추측하지 못하게)
+        if key and not hmac.compare_digest(x_api_key.encode(), key.encode()):
+            raise HTTPException(401, "API 키가 없거나 틀렸습니다", headers={"WWW-Authenticate": "ApiKey"})
+
+    auth = dict(dependencies=[Depends(require_key)])
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         seed = int(os.environ.get("ATO_SEED", 7))
@@ -149,29 +168,29 @@ def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None 
     def health():
         return {"status": "ok"}
 
-    @app.post("/v1/logins", response_model=Verdict)
+    @app.post("/v1/logins", response_model=Verdict, **auth)
     def login(ev: LoginEvent):
         return _call(app.state.scorer.login, ev.model_dump())
 
-    @app.post("/v1/logins/{login_id}/verified", response_model=Verdict)
+    @app.post("/v1/logins/{login_id}/verified", response_model=Verdict, **auth)
     def verified(login_id: str):
         """추가 인증(OTP 등)을 통과했을 때 부른다. 이때 이 로그인의 기기·위치를 평소 패턴에 반영한다."""
         return _call(app.state.scorer.verified, login_id)
 
-    @app.post("/v1/logins/{login_id}/action", response_model=Verdict)
+    @app.post("/v1/logins/{login_id}/action", response_model=Verdict, **auth)
     def action(login_id: str, body: SensitiveAction):
         return _call(app.state.scorer.sensitive_action, login_id, body.action)
 
-    @app.post("/v1/logins/{login_id}/account-page", response_model=Verdict)
+    @app.post("/v1/logins/{login_id}/account-page", response_model=Verdict, **auth)
     def account_page(login_id: str, body: AccountPage):
         return _call(app.state.scorer.account_page, login_id, body.pages_before, body.secs)
 
-    @app.post("/v1/signups", response_model=SignupVerdict)
+    @app.post("/v1/signups", response_model=SignupVerdict, **auth)
     def signup(ev: SignupEvent):
         """가입 시점 판정: allow / verify(휴대폰·CAPTCHA) / block."""
         return _call(app.state.signups.signup, ev.model_dump(), what="signup_id")
 
-    @app.post("/v1/signups/{signup_id}/reward", response_model=SignupVerdict)
+    @app.post("/v1/signups/{signup_id}/reward", response_model=SignupVerdict, **auth)
     def reward(signup_id: str, body: Redeem | None = None):
         """웰컴 포인트를 쓰려는 순간. 가입 위험도가 중간 이상인데 가입 직후면 reward_hold=true(지급 보류)."""
         return _call(app.state.signups.reward, signup_id, body.ts if body else None, what="signup_id")
