@@ -18,10 +18,22 @@ fly auth login
 
 ## 1. 앱 만들기
 
-앱 이름은 Fly 전체에서 유일해야 합니다. 아래 `ato-guard-<이름>`을 원하는 이름으로 바꾸세요.
+앱 이름은 Fly 전체에서 유일해야 합니다. 먼저 쓸 이름을 변수에 넣어 두면 아래 명령을 그대로 복사해 쓸 수 있습니다
+(`ato-guard-myname` 부분만 바꾸세요. `<`, `>` 같은 기호를 넣으면 zsh가 오류를 냅니다).
 
 ```bash
-fly apps create ato-guard-<이름>
+export APP=ato-guard-myname
+```
+
+```bash
+fly apps create "$APP"
+```
+
+**아래 명령은 모두 저장소 폴더(`ato-guard`) 안에서 실행합니다.** `fly deploy`는 실행한 폴더에서 `fly.toml`과
+`Dockerfile`을 찾습니다. 다른 폴더에서 실행하면 `could not create a fly.toml from any machines` 오류가 납니다.
+
+```bash
+cd ato-guard
 ```
 
 ## 2. API 키 만들고 넣기
@@ -34,7 +46,7 @@ export ATO_API_KEY=$(openssl rand -hex 32)
 ```
 
 ```bash
-fly secrets set ATO_API_KEY="$ATO_API_KEY" -a ato-guard-<이름>
+fly secrets set ATO_API_KEY="$ATO_API_KEY" -a "$APP"
 ```
 
 ## 3. 배포 (머신 1대)
@@ -43,25 +55,25 @@ fly secrets set ATO_API_KEY="$ATO_API_KEY" -a ato-guard-<이름>
 IP 급증 같은 규칙이 절반씩만 셉니다.
 
 ```bash
-fly deploy --ha=false -a ato-guard-<이름>
+fly deploy --ha=false -a "$APP"
 ```
 
 확인(키 없이 열려 있는 상태 확인 경로):
 
 ```bash
-curl https://ato-guard-<이름>.fly.dev/health
+curl "https://$APP.fly.dev/health"
 ```
 
 키 없이 `/v1/*`를 부르면 401이어야 합니다:
 
 ```bash
-curl -s -o /dev/null -w "%{http_code}\n" -X POST https://ato-guard-<이름>.fly.dev/v1/logins -H 'content-type: application/json' -d '{}'
+curl -s -o /dev/null -w "%{http_code}\n" -X POST "https://$APP.fly.dev/v1/logins" -H 'content-type: application/json' -d '{}'
 ```
 
 ## 4. 적대적 테스트
 
 ```bash
-.venv/bin/python -m atoguard.redteam --url https://ato-guard-<이름>.fly.dev --label fly
+.venv/bin/python -m atoguard.redteam --url "https://$APP.fly.dev" --label fly
 ```
 
 - 결과: `reports/redteam_fly.md` (건별 CSV는 같은 이름의 `.logins.csv`, `.signups.csv`, git에는 올리지 않음)
@@ -72,7 +84,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST https://ato-guard-<이름>.fly.
 409가 납니다. 머신을 재시작해 상태를 비운 뒤 돌리세요.
 
 ```bash
-fly apps restart ato-guard-<이름>
+fly apps restart "$APP"
 ```
 
 ## 5. 정리
@@ -80,7 +92,7 @@ fly apps restart ato-guard-<이름>
 쓰지 않을 때는 트래픽이 없으면 자동으로 멈춥니다(`auto_stop_machines = "stop"`). 완전히 지우려면:
 
 ```bash
-fly apps destroy ato-guard-<이름>
+fly apps destroy "$APP"
 ```
 
 요금은 머신이 켜져 있는 시간만큼 붙습니다. 정확한 금액은 Fly.io 요금 페이지에서 확인하세요.
