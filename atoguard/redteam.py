@@ -93,7 +93,9 @@ class Client:
 
 
 def _jsonable(d: dict) -> dict:
-    return {k: (v.isoformat() if isinstance(v, pd.Timestamp) else v) for k, v in d.items()}
+    """시각은 UTC임을 명시해 보낸다(+00:00)."""
+    return {k: (v.tz_localize("UTC").isoformat() if isinstance(v, pd.Timestamp) and v.tz is None
+                else v.isoformat() if isinstance(v, pd.Timestamp) else v) for k, v in d.items()}
 
 
 # ---- 피해자 정보: 서버가 아는 앞 30일 합성 기록 ----
@@ -252,7 +254,7 @@ def build_signups(start: pd.Timestamp, end: pd.Timestamp, rng) -> list[dict]:
 
 def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print) -> tuple[pd.DataFrame, pd.DataFrame]:
     rng = np.random.default_rng(rng_seed)
-    end = pd.Timestamp.now().floor("s") - pd.Timedelta(minutes=1)
+    end = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s") - pd.Timedelta(minutes=1)  # 서버와 같은 UTC 기준
     start = end - WINDOW
     log("피해자 정보 준비(서버와 같은 합성 데이터)…")
     v = victims(n_users, seed)
@@ -338,6 +340,17 @@ def write_report(label: str, url: str, logins: pd.DataFrame, signups: pd.DataFra
     return text
 
 
+def _pin_host(host: str, ip: str) -> None:
+    """이 프로세스 안에서 host의 주소 조회만 ip로 돌려준다(/etc/hosts 한 줄과 같은 효과)."""
+    import socket
+    real = socket.getaddrinfo
+
+    def getaddrinfo(name, *args, **kw):
+        return real(ip if name == host else name, *args, **kw)
+
+    socket.getaddrinfo = getaddrinfo
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://localhost:8000")
@@ -346,7 +359,14 @@ def main() -> None:
     ap.add_argument("--users", type=int, default=int(os.environ.get("ATO_USERS", 500)), help="서버의 ATO_USERS와 같게")
     ap.add_argument("--seed", type=int, default=int(os.environ.get("ATO_SEED", 7)), help="서버의 ATO_SEED와 같게")
     ap.add_argument("--rng", type=int, default=2026, help="공격 시나리오 난수 시드")
+    ap.add_argument("--key-file", help="API 키를 담은 파일(키를 명령줄·환경변수에 노출하지 않을 때)")
+    ap.add_argument("--connect-ip", help="URL의 호스트 이름 대신 이 IP로 접속(로컬 DNS가 안 될 때). "
+                                         "TLS 인증서는 원래 호스트 이름으로 그대로 검증한다")
     a = ap.parse_args()
+    if a.key_file:
+        a.key = Path(a.key_file).expanduser().read_text().strip()
+    if a.connect_ip:
+        _pin_host(httpx.URL(a.url).host, a.connect_ip)
     client = Client(a.url, a.key)
     print(f"{a.url} 준비 확인…")
     client.wait_ready()

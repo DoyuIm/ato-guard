@@ -35,7 +35,12 @@ from .pipeline import SPLIT, fit_models
 from .rules import RuleState
 from .summarize import template_summary
 
-MAX_OPEN_LOGINS = 100_000  # 메모리에 들고 있는 최근 로그인 수(오래된 것부터 버림)
+MAX_OPEN_LOGINS = 100_000
+
+
+def utc_now() -> pd.Timestamp:
+    """시간대 없는 UTC 현재 시각. 내부 기록은 모두 이 기준이다(서버가 놓인 곳의 시간대와 무관)."""
+    return pd.Timestamp.now(tz="UTC").tz_localize(None)  # 메모리에 들고 있는 최근 로그인 수(오래된 것부터 버림)
 
 
 class Scorer:
@@ -97,7 +102,7 @@ class Scorer:
         같은 사용자의 이전 시도보다 과거 시각이면 ValueError(순서가 뒤집힌 이벤트는 받지 않는다).
         """
         ev = dict(event)
-        ev["ts"] = pd.Timestamp(ev.get("ts") or pd.Timestamp.now())
+        ev["ts"] = pd.Timestamp(ev.get("ts") or utc_now())
         r = SimpleNamespace(**ev)
         with self._lock:
             last = self.features.last_seen(r.user_id)

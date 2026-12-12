@@ -472,3 +472,17 @@ def test_redteam_runs_against_app_and_reports_known_limits():
     assert rate("3 봇 가입 몰아치기", "쉬운 봇") == 1
     assert rate("정상", "정상 로그인") < 0.05 and rate("정상", "정상 가입") < 0.15
     assert rate("5b 위조 기기 + 세션 흉내", "위조 기기 + 세션 흉내") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
+
+
+def test_api_times_are_utc_regardless_of_client_timezone():
+    """한국(+09:00) 클라이언트가 보낸 '지금'은 받아들이고, 시간대 없는 한국 현지 시각(UTC보다 9시간 앞)은 미래로 거절."""
+    from fastapi.testclient import TestClient
+    from atoguard.api import create_app
+    from atoguard.service import Scorer, utc_now
+    normal, _ = _known_login()
+    now = utc_now()
+    with TestClient(create_app(Scorer.bootstrap(40, 3), api_key="")) as client:
+        kst = (now + pd.Timedelta(hours=9)).tz_localize("Asia/Seoul").isoformat()
+        assert client.post("/v1/logins", json=normal | dict(ts=kst)).status_code == 200
+        naive_kst = str(now + pd.Timedelta(hours=9, minutes=1))
+        assert client.post("/v1/logins", json=normal | dict(ts=naive_kst, user_id="u_x")).status_code == 422

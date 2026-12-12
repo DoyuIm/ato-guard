@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from ..model import AnomalyModel
+from ..service import utc_now
 from ..pipeline import SPLIT
 from .detect import (MEDIUM, SIGNUP_FEATURES, STRONG, SURGE, SignupState, apply_signup_rules,
                      decide_signup)
@@ -79,7 +80,7 @@ class SignupScorer:
         사이트 전체 가입 급증을 시간 창으로 세므로, 지금까지 받은 가장 늦은 가입보다 과거 시각이면 ValueError.
         """
         ev = dict(event)
-        ev["ts"] = pd.Timestamp(ev.get("ts") or pd.Timestamp.now())
+        ev["ts"] = pd.Timestamp(ev.get("ts") or utc_now())
         ev["referral_code"] = ev.get("referral_code") or ""
         with self._lock:
             if self.last_ts is not None and ev["ts"] < self.last_ts:
@@ -98,7 +99,7 @@ class SignupScorer:
         """웰컴 포인트를 쓰려는 순간. ts는 사용 시각(비우면 지금)."""
         with self._lock:
             rec = self._signups[signup_id]  # 없으면 KeyError
-        ts = pd.Timestamp(ts or pd.Timestamp.now())
+        ts = pd.Timestamp(ts or utc_now())
         hours = (ts - rec["ts"]).total_seconds() / 3600
         if hours < 0:
             raise ValueError("포인트 사용 시각이 가입 시각보다 이릅니다.")

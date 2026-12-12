@@ -11,7 +11,7 @@ import ipaddress
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -32,12 +32,17 @@ def _check_ip(v: str) -> str:
 
 
 def _check_ts(v: datetime | None) -> datetime | None:
+    """모든 시각은 UTC로 다룬다. 시간대가 있으면 UTC로 바꾸고, 없으면 UTC로 본다.
+
+    서버가 놓인 곳의 시간대로 해석하면 클라이언트와 서버의 시간대가 다를 때(예: 한국 PC, UTC 서버)
+    시각이 몇 시간씩 밀려 '미래 시각'으로 거절되거나 접속 시각 특징이 틀어진다.
+    """
     if v is None:
         return None
-    if v.tzinfo is not None:  # 내부 기록은 시간대 없는 서버 현지 시각
-        v = v.astimezone().replace(tzinfo=None)
-    if v > datetime.now() + MAX_CLOCK_SKEW:
-        raise ValueError("미래 시각입니다")
+    if v.tzinfo is not None:
+        v = v.astimezone(timezone.utc).replace(tzinfo=None)
+    if v > datetime.now(timezone.utc).replace(tzinfo=None) + MAX_CLOCK_SKEW:
+        raise ValueError("미래 시각입니다(시각은 UTC 기준)")
     return v
 
 
@@ -52,7 +57,7 @@ class LoginEvent(BaseModel):
     device_id: str = Field(min_length=1, max_length=128)
     ua: Literal["mobile", "pc"]
     success: bool
-    ts: datetime | None = Field(None, description="비우면 서버 현재 시각. 시간대가 있으면 서버 현지 시각으로 바꾼다")
+    ts: datetime | None = Field(None, description="UTC 기준. 시간대가 있으면 UTC로 바꾸고, 없으면 UTC로 본다. 비우면 지금")
 
     @field_validator("ip")
     @classmethod
@@ -94,7 +99,7 @@ class SignupEvent(BaseModel):
     form_secs: float = Field(ge=0, le=86_400, description="가입 양식 작성에 걸린 초")
     input_events: int = Field(ge=0, le=100_000, description="양식 작성 중 키 입력·클릭 수")
     referral_code: str = Field("", max_length=64, description="추천 코드(없으면 빈 값)")
-    ts: datetime | None = Field(None, description="비우면 서버 현재 시각")
+    ts: datetime | None = Field(None, description="UTC 기준(시간대 없으면 UTC로 봄). 비우면 지금")
 
     @field_validator("ip")
     @classmethod
@@ -108,7 +113,7 @@ class SignupEvent(BaseModel):
 
 
 class Redeem(BaseModel):
-    ts: datetime | None = Field(None, description="웰컴 포인트 사용 시각. 비우면 서버 현재 시각")
+    ts: datetime | None = Field(None, description="웰컴 포인트 사용 시각, UTC 기준. 비우면 지금")
 
     @field_validator("ts")
     @classmethod
