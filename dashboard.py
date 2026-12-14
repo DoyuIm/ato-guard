@@ -332,10 +332,18 @@ with tab_signup:
         st.markdown(f"**가입 시점: {SIGNUP_KO[sv['decision']]}** · 위험도 {sv['risk']:.4f}")
         st.info(sv["summary"])
         if sv["decision"] != "block":
-            hours = st.number_input("가입 몇 시간 뒤 웰컴 포인트를 쓰나요?", 0.0, 720.0, 0.5, step=0.5)
+            h1, h2, h3 = st.columns([1, 1, 1])
+            hours = h1.number_input("가입 몇 시간 뒤 웰컴 포인트를 쓰나요?", 0.0, 720.0, 0.5, step=0.5)
+            demo_phone = {"쉬운 봇": "070-4821-1234"}.get(sname, "010-2468-1357")
+            phone = h2.text_input("문자 인증한 휴대폰 번호", demo_phone, key=f"su_{seed}_{sname}_phone",
+                                  help="웰컴 포인트는 휴대폰 번호 하나당 한 번. 비우면 인증 없음")
+            reused = h3.checkbox("이 번호로 다른 계정이 이미 포인트를 받음", False, key=f"su_{seed}_{sname}_reused")
             if st.button("포인트 사용 판정"):
-                st.session_state.s_reward = st.session_state.s_demo.clone().reward(
-                    sv["signup_id"], sp["ts"] + pd.Timedelta(hours=hours))
+                demo = st.session_state.s_demo.clone()
+                when = sp["ts"] + pd.Timedelta(hours=hours)
+                if reused:  # 어제 다른 계정이 같은 번호로 받은 기록(가입 직후 사용 아님)
+                    demo.record_redemption(when - pd.Timedelta(days=1), 72.0, phone)
+                st.session_state.s_reward = demo.reward(sv["signup_id"], when, phone or None)
             rv = st.session_state.get("s_reward")
             if rv:
                 st.markdown(f"**포인트 사용: {'지급 보류·검토' if rv['reward_hold'] else '지급'}** · "

@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import bisect
+import hashlib
+import hmac
 import math
 import re
 from collections import defaultdict, deque
@@ -40,6 +42,9 @@ HOLD_RISK, HOLD_HOURS = 0.7, 2.0  # 포인트 지급 보류: 위험도 0.7 이�
 # 정상 가입만 보면 24시간 최대 2~4건(시드 5개)이라 그보다 높게 잡았다. 서비스 규모에 맞게 다시 정해야 한다.
 QUICK_REDEEM_PER_DAY = 5
 QUICK_REDEEM_WINDOW = pd.Timedelta(hours=24)
+# 웰컴 포인트는 휴대폰 인증 번호 하나당 한 번. 인증이 없거나, 휴대폰(010)이 아니거나(070 인터넷 전화 등),
+# 그 번호로 이미 다른 계정이 신청했으면 가입 직후든 아니든 지급 보류. 포인트를 늦게 쓰는 느린 봇(4c)을 막는다.
+PHONE_REASONS = {"none": "휴대폰 인증 없음", "voip": "인터넷 전화(070) 번호", "other": "휴대폰(010)이 아닌 번호"}
 
 
 def _window(q: deque, ts, width):
@@ -105,14 +110,69 @@ class RewardState:
         return count
 
 
-def quick_redeem_counts(df: pd.DataFrame) -> pd.Series:
-    """배치용: 포인트를 쓴 가입마다, 그 사용 직전 24시간의 사이트 전체 가입 직후 사용 건수. 안 쓴 가입은 NaN."""
+def normalize_phone(raw) -> str:
+    """숫자만 남기고 국가 번호(+82)를 국내 형식으로. 빈 값이면 빈 문자열."""
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        return ""
+    d = re.sub(r"\D", "", str(raw))
+    if d.startswith("82"):
+        d = "0" + d[2:]
+    return d
+
+
+def phone_type(phone: str) -> str:
+    """none(인증 없음) / mobile(010) / voip(070) / other."""
+    if not phone:
+        return "none"
+    if phone.startswith("010") and len(phone) == 11:
+        return "mobile"
+    return "voip" if phone.startswith("070") else "other"
+
+
+class PhoneState:
+    """웰컴 포인트 신청에 쓰인 휴대폰 번호별 신청 횟수. 번호는 원본 대신 HMAC 값만 둔다."""
+
+    def __init__(self, key: bytes = b"atoguard-phone"):
+        self.key = key
+        self.claims: dict[str, int] = defaultdict(int)
+
+    def _h(self, phone: str) -> str:
+        return hmac.new(self.key, phone.encode(), hashlib.sha256).hexdigest()
+
+    def update(self, phone: str) -> int:
+        """이 번호로 앞서 신청한 횟수를 돌려주고 이번 신청을 더한다. 인증 없음은 세지 않는다."""
+        if not phone:
+            return 0
+        h = self._h(phone)
+        prior = self.claims[h]
+        self.claims[h] += 1
+        return prior
+
+    def prior(self, phone: str) -> int:
+        return self.claims.get(self._h(phone), 0) if phone else 0
+
+
+def redeem_signals(df: pd.DataFrame) -> pd.DataFrame:
+    """배치용: 포인트를 쓴 가입마다 그 순간의 신호. 포인트 사용 시각 순서로 센다. 안 쓴 가입은 NaN.
+
+    quick_redeems_24h  직전 24시간 사이트 전체 가입 직후 사용 건수
+    phone_type         인증한 번호 종류(none·mobile·voip·other)
+    phone_prior_claims 그 번호로 앞서 웰컴 포인트를 신청한 횟수
+    """
     used = df[df.redeem_hours.notna()]
     when = used.ts + pd.to_timedelta(used.redeem_hours, unit="h")
-    state, out = RewardState(), pd.Series(np.nan, index=df.index)
+    rewards, phones = RewardState(), PhoneState()
+    out = pd.DataFrame({"quick_redeems_24h": np.nan, "phone_type": None, "phone_prior_claims": np.nan},
+                       index=df.index)
+    has_phone = "phone" in df
     for i in when.sort_values(kind="stable").index:
-        out[i] = state.update(when[i], used.redeem_hours[i])
+        ph = normalize_phone(used.phone[i]) if has_phone else ""
+        out.loc[i] = [rewards.update(when[i], used.redeem_hours[i]), phone_type(ph), phones.update(ph)]
     return out
+
+
+def quick_redeem_counts(df: pd.DataFrame) -> pd.Series:
+    return redeem_signals(df).quick_redeems_24h
 
 
 def build_signup_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -146,21 +206,29 @@ def decide_signup(df: pd.DataFrame, verify: float = VERIFY, block: float = BLOCK
     # 가입 직후 사용이 사이트 전체에서 몰리는 중이면 위험도와 상관없이 보류(느린 가입 봇)
     wave = (df["quick_redeems_24h"] >= QUICK_REDEEM_PER_DAY) if "quick_redeems_24h" in df else False
     hold = (decision != "block") & quick & ((risk >= HOLD_RISK) | wave)
+    if "phone_type" in df:  # 휴대폰 묶기: 언제 쓰든(가입 직후가 아니어도) 적용
+        used = df.redeem_hours.notna()
+        bad_phone = used & ((df["phone_type"] != "mobile") | (df["phone_prior_claims"].fillna(0) >= 1))
+        hold = hold | ((decision != "block") & bad_phone)
     return df.assign(risk=risk, decision=decision, reward_hold=hold)
 
 
 def run(seed: int = 7, clean_train: bool = True, surge_rule: bool = True,
-        redeem_wave: bool = True) -> pd.DataFrame:
-    """clean_train, surge_rule, redeem_wave는 효과 비교용 스위치. 운영값은 모두 True."""
+        redeem_wave: bool = True, phone_rule: bool = True) -> pd.DataFrame:
+    """clean_train, surge_rule, redeem_wave, phone_rule은 효과 비교용 스위치. 운영값은 모두 True."""
     df = apply_signup_rules(build_signup_features(generate(seed)), surge_rule)
     # 라벨은 쓰지 않는다. 다만 학습 기간 가입의 약 4분의 1이 봇이라, 그대로 학습하면 '상위 3%'가 봇 무리 안에
     # 들어가 모델이 무뎌진다. 규칙에 하나도 걸리지 않은 가입만으로 학습한다(라벨 없이 할 수 있는 정제).
     train = df[(df.ts < SPLIT) & ((df.rule_score == 0) | (not clean_train))]
     df["model_score"] = AnomalyModel(seed, SIGNUP_FEATURES).fit(train).score(df)
-    if redeem_wave:
+    if redeem_wave or phone_rule:
         # 차단된 가입은 계정이 없어 포인트를 쓸 수 없으므로 세지 않는다(실시간 API도 409로 거절)
         alive = decide_signup(df).decision != "block"
-        df["quick_redeems_24h"] = quick_redeem_counts(df[alive]).reindex(df.index)
+        sig = redeem_signals(df[alive]).reindex(df.index)
+        if redeem_wave:
+            df["quick_redeems_24h"] = sig.quick_redeems_24h
+        if phone_rule:
+            df["phone_type"], df["phone_prior_claims"] = sig.phone_type, sig.phone_prior_claims
     return decide_signup(df)
 
 

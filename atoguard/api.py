@@ -121,6 +121,9 @@ class SignupEvent(BaseModel):
 
 class Redeem(BaseModel):
     ts: datetime | None = Field(None, description="웰컴 포인트 사용 시각, UTC 기준. 비우면 지금")
+    phone: str | None = Field(None, max_length=32,
+                              description="문자로 인증한 휴대폰 번호(예: 010-1234-5678, +82 10 1234 5678). "
+                                          "없거나 010이 아니거나 이미 신청에 쓰인 번호면 지급 보류. 서버는 HMAC 값만 저장")
 
     @field_validator("ts")
     @classmethod
@@ -136,6 +139,9 @@ class SignupVerdict(BaseModel):
     rule_hits: list[str]
     reward_hold: bool | None = Field(description="포인트 사용 판정 때만 값이 있음. true면 지급 보류·검토")
     redeem_hours: float | None
+    phone_check: Literal["none", "mobile", "voip", "other"] | None = Field(
+        None, description="포인트 사용 때 인증한 번호 종류. none은 인증 없음")
+    phone_prior_claims: int | None = Field(None, description="그 번호로 앞서 웰컴 포인트를 신청한 횟수")
     summary: str
 
 
@@ -206,8 +212,10 @@ def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None 
 
     @app.post("/v1/signups/{signup_id}/reward", response_model=SignupVerdict, **auth)
     def reward(signup_id: str, body: Redeem | None = None):
-        """웰컴 포인트를 쓰려는 순간. 가입 위험도가 중간 이상인데 가입 직후면 reward_hold=true(지급 보류)."""
-        return _call(app.state.signups.reward, signup_id, body.ts if body else None, what="signup_id")
+        """웰컴 포인트를 쓰려는 순간. 휴대폰 번호 하나당 한 번만 지급하고, 가입 직후 사용이 몰리거나
+        가입 위험도가 중간 이상인데 가입 직후면 reward_hold=true(지급 보류)."""
+        return _call(app.state.signups.reward, signup_id, body.ts if body else None,
+                     body.phone if body else None, what="signup_id")
 
     return app
 

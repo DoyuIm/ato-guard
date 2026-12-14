@@ -23,6 +23,8 @@ API는 같은 계정·가입의 시간 역순을 거절(409)하므로, 24시간 
   5b 위조 기기 + 세션 흉내(회피)  5와 같지만 계정 페이지까지 피해자의 평소 탐색 습관대로 들어감
   5c 5b + 가짜 기기 증명      기기 키 없이 지어낸 증명을 붙임(기기 바인딩이 서명을 제대로 거르는지)
   4c 느린 가입 봇 + 늦게 사용  4의 가입 봇이 포인트를 3~18시간 기다렸다 씀(가입 직후 사용 모아 보기를 피함)
+  4d 4c + 계정마다 새 유심    번호를 계정마다 새로 사서 인증(휴대폰 번호 묶기를 돈으로 피함)
+  가입 봇의 휴대폰 번호는 유심 몇 개를 돌려 쓰거나 인터넷 전화(070), 정상 가입은 사람마다 다른 010 번호
 
 기기 바인딩(--device-key-file): 서버가 ATO_DEVICE_KEY로 기기 바인딩을 켰다면 같은 값을 주어 진짜 사용자가
 자기 기기 키로 증명을 붙이게 한다. 주지 않으면 진짜 사용자도 증명이 없어 오탐으로 잡힌다.
@@ -267,6 +269,31 @@ def build_signups(start: pd.Timestamp, end: pd.Timestamp, rng) -> list[dict]:
                                  country="KR", device_id=f"patientbot_{k}", form_secs=secs,
                                  input_events=int(secs * rng.uniform(0.6, 1.0)), referral_code=""),
                        redeem_h=float(rng.uniform(3, 18))))
+
+    # 휴대폰 번호(포인트 받을 때 문자 인증). 위 시나리오의 난수를 바꾸지 않도록 따로 만든다.
+    prng = np.random.default_rng(int(rng.integers(1 << 30)))
+    phone = lambda prefix="010": f"{prefix}-{prng.integers(1000, 10000)}-{prng.integers(1000, 10000)}"
+    # 봇 운영자는 유심 몇 개를 돌려 쓰거나 싼 인터넷 전화(070)를 쓴다
+    pools = {"쉬운 봇": [phone() for _ in range(3)], "느린 가입 봇": [phone() for _ in range(15)],
+             "늦게 쓰는 가입 봇": [phone() for _ in range(6)]}
+    voip_rate = {"쉬운 봇": 0.9, "느린 가입 봇": 0.3, "늦게 쓰는 가입 봇": 0.3}
+    for e in ev:
+        if e["kind"] == "정상 가입":
+            e["phone"] = phone()
+        else:
+            pool = pools[e["kind"]]
+            e["phone"] = phone("070") if prng.random() < voip_rate[e["kind"]] else pool[prng.integers(len(pool))]
+    # 4d 4c와 같지만 계정마다 새 실제 휴대폰 번호(유심)를 사서 인증(번호 묶기를 돈으로 피함)
+    for k in range(30):
+        secs = float(prng.uniform(20, 60))
+        ev.append(dict(scenario="4d 늦게 사용 + 계정마다 새 유심", kind="유심 사는 가입 봇", attack=True,
+                       ts=start + pd.Timedelta(hours=float(prng.uniform(2, 14))),  # 시간당 2~3건(급증 규칙 아래)
+                       body=dict(email=f"{prng.choice(names)}{prng.choice(given)}{prng.integers(1, 99)}@"
+                                       f"{prng.choice(mails)}",
+                                 ip=_ip(prng, str(prng.choice([211, 223]))), ip_type="residential", country="KR",
+                                 device_id=f"simbot_{k}", form_secs=secs,
+                                 input_events=int(secs * prng.uniform(0.6, 1.0)), referral_code=""),
+                       redeem_h=float(prng.uniform(3, 10)), phone=phone()))
     return sorted(ev, key=lambda e: e["ts"])
 
 
@@ -324,7 +351,7 @@ def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print,
                           reward_hold=None, risk=r["risk"], rule_hits=",".join(r["rule_hits"]), summary=r["summary"],
                           signup_id=r["signup_id"])
         elif res[i]["decision"] != "block":
-            rv = client.post(f"/v1/signups/{res[i]['signup_id']}/reward", dict(ts=when))
+            rv = client.post(f"/v1/signups/{res[i]['signup_id']}/reward", dict(ts=when, phone=e.get("phone")))
             res[i].update(reward_hold=rv["reward_hold"], summary=rv["summary"])
     out = [{k: v for k, v in res[i].items() if k != "signup_id"} for i in range(len(signups))]
     return login_df, pd.DataFrame(out)

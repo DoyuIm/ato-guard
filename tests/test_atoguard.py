@@ -391,9 +391,9 @@ def test_realtime_signup_scorer_matches_batch():
             v = scorer.signup(_signup_event(r))
             ids[i], got[i] = v["signup_id"], v
         elif kind == 1 and got[i]["decision"] != "block":
-            got[i] = scorer.reward(ids[i], t)
+            got[i] = scorer.reward(ids[i], t, r.phone)
         elif kind == 2:
-            scorer.rewards.update(t, r.redeem_hours)
+            scorer.record_redemption(t, r.redeem_hours, r.phone)
     idx = live[window].index
     assert [got[i]["decision"] for i in idx] == list(batch.decision[idx])
     assert np.allclose([got[i]["model_score"] for i in idx], batch.model_score[idx])
@@ -416,13 +416,22 @@ def test_signup_api_endpoints():
         ok = post(p["정상 가입"]).json()
         assert ok["decision"] == "allow" and ok["reward_hold"] is None
         later = lambda h: str(pd.Timestamp(p["정상 가입"]["ts"]) + pd.Timedelta(hours=h))
-        # 이 시각에는 합성 데이터의 작업장이 가입 직후 포인트를 쓰는 중이라(직전 24시간 기준 이상),
-        # 위험도가 낮은 정상 가입도 가입 직후에 쓰면 보류된다. 몇십 시간 뒤에 쓰면 지급.
-        r = client.post(f"/v1/signups/{ok['signup_id']}/reward", json=dict(ts=later(0.5))).json()
-        assert r["reward_hold"] is True and "지난 24시간 가입 직후 포인트 사용" in r["summary"]
-        ok2 = post(p["정상 가입"] | dict(email="hanyerin3@daum.net", ts=later(0.05))).json()
-        r2 = client.post(f"/v1/signups/{ok2['signup_id']}/reward", json=dict(ts=later(30))).json()
-        assert r2["reward_hold"] is False
+        # 휴대폰 번호 하나당 웰컴 포인트 한 번. 몇십 시간 뒤(가입 직후가 아님)에 써도 적용된다
+        claim = lambda sid, h, phone=None: client.post(f"/v1/signups/{sid}/reward",
+                                                     json=dict(ts=later(h), phone=phone)).json()
+        r = claim(ok["signup_id"], 30, "010-1234-5678")
+        assert r["reward_hold"] is False and r["phone_check"] == "mobile" and r["phone_prior_claims"] == 0
+        person = lambda k, h, email: p["정상 가입"] | dict(email=email, ts=later(h), device_id=f"phone_t{k}",
+                                                         ip=f"223.41.8.{k}")  # 서로 다른 사람
+        second = post(person(1, 0.05, "hanyerin3@daum.net")).json()
+        again = claim(second["signup_id"], 31, "+82 10-1234-5678")  # 같은 번호, 다른 표기
+        assert again["reward_hold"] is True and again["phone_prior_claims"] == 1
+        assert "같은 휴대폰 번호로 이미 웰컴 포인트 신청 1회" in again["summary"]
+        voip = post(person(2, 0.06, "ohjisoo7@naver.com")).json()
+        assert claim(voip["signup_id"], 32, "070-1234-9999")["phone_check"] == "voip"
+        nophone = post(person(3, 0.07, "kangyuna@gmail.com")).json()
+        r = claim(nophone["signup_id"], 33)
+        assert r["reward_hold"] is True and r["phone_check"] == "none" and "휴대폰 인증 없음" in r["summary"]
         bot = post(p["쉬운 봇"] | dict(ts=later(0.1))).json()
         assert bot["decision"] == "block" and "disposable_email" in bot["rule_hits"]
         assert client.post(f"/v1/signups/{bot['signup_id']}/reward", json=dict(ts=later(0.5))).status_code == 409
@@ -430,8 +439,8 @@ def test_signup_api_endpoints():
         mid = post(p["정상 가입"] | dict(email="choiyuna77@gmail.com", ip="45.77.1.2",
                                       ip_type="datacenter", device_id="pc_9", ts=later(0.2))).json()
         assert mid["decision"] != "block"
-        held = client.post(f"/v1/signups/{mid['signup_id']}/reward", json=dict(ts=later(0.7))).json()
-        assert held["reward_hold"] is True
+        held = claim(mid["signup_id"], 0.7, "010-5555-0101")  # 번호는 깨끗해도 위험도 + 가입 직후라 보류
+        assert held["reward_hold"] is True and held["phone_prior_claims"] == 0
         assert client.post("/v1/signups/nope/reward", json={}).status_code == 404
         assert post(p["정상 가입"] | dict(ts="2001-01-01T00:00:00")).status_code == 409  # 시간 역순
         for bad in (dict(email="no-at-sign"), dict(ip="1.2.3"), dict(form_secs=-1), dict(device_id=""),
@@ -476,8 +485,8 @@ def test_api_key_required_when_configured():
 
 
 def test_redteam_runs_against_app_and_reports_known_limits():
-    """적대적 테스트를 앱 안에서 그대로 돌린다(기기 바인딩 켬). 쉬운 공격, 기기 위조(5·5b·5c), 느린 가입 봇은
-    막고, 알려진 한계(포인트를 몇 시간 기다렸다 쓰는 느린 봇, 4c)는 통과한다."""
+    """적대적 테스트를 앱 안에서 그대로 돌린다(기기 바인딩 켬). 쉬운 공격, 기기 위조(5·5b·5c), 느린 가입 봇(4·4c)은
+    막고, 알려진 한계(계정마다 새 유심을 사는 봇, 4d)는 통과한다."""
     from fastapi.testclient import TestClient
     from atoguard import redteam as RT
     from atoguard.api import create_app
@@ -502,7 +511,9 @@ def test_redteam_runs_against_app_and_reports_known_limits():
                      ("5c 5b + 가짜 기기 증명", "위조 기기 + 가짜 증명")):
         assert rate(sc, kind) == 1, sc  # 기기 바인딩으로 막음
     assert rate("4 느린 공격", "느린 가입 봇") >= 0.9  # 포인트 지급 시점의 24시간 모아 보기로 막음
-    assert rate("4c 느린 가입 봇 + 늦게 사용", "늦게 쓰는 가입 봇") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
+    assert rate("4c 느린 가입 봇 + 늦게 사용", "늦게 쓰는 가입 봇") >= 0.7  # 휴대폰 번호 묶기(유심 첫 사용만 통과)
+    assert rate("4d 늦게 사용 + 계정마다 새 유심", "유심 사는 가입 봇") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
+    assert not normal_signups.summary.str.contains("휴대폰|070|같은 휴대폰").any()  # 정상은 번호 때문에 보류 안 됨
 
 
 def test_api_times_are_utc_regardless_of_client_timezone():
@@ -584,3 +595,17 @@ def test_dashboard_spoofed_device_preset_needs_device_proof():
         next(b for b in at.button if b.label == "로그인 판정").click()
         at.run()
         assert not at.exception and any(want in m.value for m in at.markdown), signed
+
+
+def test_dashboard_signup_reward_checks_phone():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "dashboard.py"), default_timeout=180).run()
+    next(r for r in at.radio if r.label == "가입 예시").set_value("정상 가입").run()
+    next(b for b in at.button if b.label == "가입 판정").click().run()
+    for reused, want in ((False, "지급**"), (True, "같은 휴대폰 번호")):
+        next(n for n in at.number_input if n.label.startswith("가입 몇 시간")).set_value(30)
+        next(c for c in at.checkbox if c.label.startswith("이 번호로 다른 계정")).set_value(reused)
+        next(b for b in at.button if b.label == "포인트 사용 판정").click()
+        at.run()
+        assert not at.exception and any(want in x.value for x in list(at.markdown) + list(at.info)), reused

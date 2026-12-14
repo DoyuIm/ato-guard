@@ -7,6 +7,7 @@
            사람 속도로 입력, 메일도 흔한 이름).
   작업장   사람이 며칠에 걸쳐 5~15개 계정을 같은 추천 코드로 만들고 웰컴 포인트를 바로 쓴다.
            70%는 휴대폰 2~3대를 돌려 쓰고, 30%는 에뮬레이터로 매번 다른 기기처럼 보인다(어려운 케이스).
+웰컴 포인트를 받을 때 인증하는 휴대폰 번호(phone)도 붙인다(assign_phones).
 """
 from __future__ import annotations
 
@@ -127,9 +128,51 @@ def _farms(rng, start_id, codes):
     return rows
 
 
+def _phone(rng, prefix: str = "010") -> str:
+    return f"{prefix}-{rng.integers(1000, 10000)}-{rng.integers(1000, 10000)}"
+
+
+def assign_phones(df: pd.DataFrame, seed: int) -> pd.Series:
+    """웰컴 포인트를 받을 때 인증하는 휴대폰 번호. 다른 열의 난수를 바꾸지 않도록 따로 만든다.
+
+      정상     사람마다 다른 010 번호. 0.5%는 인터넷 전화(070), 1%는 가족 등 다른 정상 가입자와 번호를 같이 씀
+      봇       캠페인마다 유심 묶음(가입 수의 10~12%)을 돌려 쓰거나, 싸게 사는 인터넷 전화(070) 번호
+               (쉬운 봇 60%, 어려운 봇 40%가 070)
+      작업장   가진 휴대폰 2~3대의 번호를 돌려 씀(에뮬레이터로 기기를 바꿔도 문자 인증은 실제 폰으로 받음)
+    """
+    rng = np.random.default_rng(seed + 10_007)
+    phones = pd.Series("", index=df.index, dtype=object)
+    normal_seen: list[str] = []
+    pools: dict[str, list[str]] = {}
+    group_size = df.device_id.str.split("_").str[0].value_counts()
+    for r in df.itertuples():
+        i, dev = r.Index, r.device_id
+        if r.attack_type == "normal":
+            u = rng.random()
+            if u < 0.005:
+                ph = _phone(rng, "070")
+            elif u < 0.015 and normal_seen:
+                ph = normal_seen[rng.integers(len(normal_seen))]
+            else:
+                ph = _phone(rng)
+            normal_seen.append(ph)
+        elif r.attack_type == "bot":
+            group = dev.split("_")[0]  # bot3 / hb3: 캠페인
+            n = int(group_size[group])
+            pool = pools.setdefault(group, [_phone(rng) for _ in range(max(3, n // (10 if r.hard else 8)))])
+            ph = _phone(rng, "070") if rng.random() < (0.4 if r.hard else 0.6) else pool[rng.integers(len(pool))]
+        else:  # farm
+            group = "f" + dev.split("_")[0].lstrip("farmemu")  # farm5_1, emu5_9 → f5
+            pool = pools.setdefault(group, [_phone(rng) for _ in range(int(rng.integers(2, 4)))])
+            ph = pool[rng.integers(len(pool))]
+        phones[i] = ph
+    return phones
+
+
 def generate(seed: int = 7) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     rows, codes = _normal(rng)
     bots, n = _bots(rng, len(rows))
     rows += bots + _farms(rng, n, codes)
-    return pd.DataFrame(rows).sort_values("ts", kind="stable").reset_index(drop=True)
+    df = pd.DataFrame(rows).sort_values("ts", kind="stable").reset_index(drop=True)
+    return df.assign(phone=assign_phones(df, seed))
