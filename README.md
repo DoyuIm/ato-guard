@@ -222,7 +222,9 @@ API를 Fly.io에 올리고([docs/deploy.md](docs/deploy.md)), 같은 인스턴�
 .venv/bin/python -m atoguard.redteam --url https://<앱>.fly.dev --label fly  # 배포본(키는 ATO_API_KEY)
 ```
 
-로컬 결과([reports/redteam_local.md](reports/redteam_local.md)), 막은 비율:
+Fly.io 배포본(도쿄 리전, 머신 1대) 결과([reports/redteam_fly.md](reports/redteam_fly.md)). 요청 1,487건을 103초에 처리했고,
+로컬 결과([reports/redteam_local.md](reports/redteam_local.md))와 같습니다(스터핑 실패 시도 차단만 100% → 99%, 실행 시각에 따라
+접속 시각 특징이 달라지는 정도의 차이). 막은 비율:
 
 | 시나리오 | 막은 비율 | 어디서 막았나 |
 |---|---|---|
