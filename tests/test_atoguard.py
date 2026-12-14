@@ -455,23 +455,28 @@ def test_api_key_required_when_configured():
 
 
 def test_redteam_runs_against_app_and_reports_known_limits():
-    """적대적 테스트를 앱 안에서 그대로 돌린다. 쉬운 공격은 막고, 알려진 한계(5b, 느린 가입 봇)는 통과한다."""
+    """적대적 테스트를 앱 안에서 그대로 돌린다(기기 바인딩 켬). 쉬운 공격과 기기 위조(5·5b·5c)는 막고,
+    알려진 한계(사람처럼 천천히 가입하는 봇)는 통과한다."""
     from fastapi.testclient import TestClient
     from atoguard import redteam as RT
     from atoguard.api import create_app
     from atoguard.service import Scorer
     from atoguard.signup.service import SignupScorer
-    app = create_app(Scorer.bootstrap(500, 7), SignupScorer.bootstrap(7), api_key="k")
+    master = b"redteam-test-master"
+    app = create_app(Scorer.bootstrap(500, 7, device_key=master), SignupScorer.bootstrap(7), api_key="k")
     with TestClient(app, headers={"X-API-Key": "k"}) as http:
         client = RT.Client("http://testserver", None)
         client.http = http
-        logins, signups = RT.run(client, 500, 7, rng_seed=1, log=lambda *_: None)
+        logins, signups = RT.run(client, 500, 7, rng_seed=1, log=lambda *_: None, device_master=master)
     s = RT.summarize(logins, signups).set_index("시나리오")
     rate = lambda sc, kind: s[s.대상 == kind].loc[sc, "막은_비율"]
     assert rate("1 크리덴셜 스터핑", "스터핑") == 1 and rate("2 표적 탈취", "표적 탈취") == 1
     assert rate("3 봇 가입 몰아치기", "쉬운 봇") == 1
     assert rate("정상", "정상 로그인") < 0.05 and rate("정상", "정상 가입") < 0.15
-    assert rate("5b 위조 기기 + 세션 흉내", "위조 기기 + 세션 흉내") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
+    for sc, kind in (("5 같은 도시 위조 기기", "위조 기기 탈취"), ("5b 위조 기기 + 세션 흉내", "위조 기기 + 세션 흉내"),
+                     ("5c 5b + 가짜 기기 증명", "위조 기기 + 가짜 증명")):
+        assert rate(sc, kind) == 1, sc  # 기기 바인딩으로 막음
+    assert rate("4 느린 공격", "느린 가입 봇") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
 
 
 def test_api_times_are_utc_regardless_of_client_timezone():
@@ -486,3 +491,70 @@ def test_api_times_are_utc_regardless_of_client_timezone():
         assert client.post("/v1/logins", json=normal | dict(ts=kst)).status_code == 200
         naive_kst = str(now + pd.Timedelta(hours=9, minutes=1))
         assert client.post("/v1/logins", json=normal | dict(ts=naive_kst, user_id="u_x")).status_code == 422
+
+
+def test_device_binding_blocks_spoofed_device_id():
+    """5b: 피해자 기기 ID를 베껴도 기기 키가 없으면 증명을 못 만들어 추가 인증에 걸린다."""
+    from atoguard.device import device_proof, device_secret
+    from atoguard.service import Scorer
+    master = b"test-master"
+    normal, _ = _known_login()
+    ts = pd.Timestamp(normal["ts"])
+    plain = Scorer.bootstrap(40, 3)
+    bound = Scorer.bootstrap(40, 3, device_key=master)
+    base = plain.login(normal)
+    secret = device_secret(master, normal["user_id"], normal["device_id"])
+    ok = bound.clone().login(normal | dict(device_proof=device_proof(secret, normal["user_id"],
+                                                                    normal["device_id"], ts)))
+    assert ok["device_check"] == "verified" and ok["decision"] == base["decision"] == "allow"
+
+    spoof = bound.clone().login(normal)  # 같은 도시·기기 ID·시각, 증명만 없음
+    assert spoof["device_check"] == "missing" and spoof["decision"] == "step_up"
+    assert "device_unverified" in spoof["rule_hits"] and "기기 증명 없음" in spoof["summary"]
+    wrong = bound.clone().login(normal | dict(device_proof="0" * 64))
+    assert wrong["device_check"] == "invalid" and wrong["decision"] != "allow"
+
+    # 같은 증명 재사용(재전송) 차단
+    s = bound.clone()
+    proof = device_proof(secret, normal["user_id"], normal["device_id"], ts)
+    assert s.login(normal | dict(device_proof=proof))["device_check"] == "verified"
+    assert s.login(normal | dict(device_proof=proof))["device_check"] == "invalid"
+
+
+def test_device_enrollment_and_reenrollment_after_otp():
+    from atoguard.device import device_proof
+    from atoguard.service import Scorer
+    normal, _ = _known_login()
+    uid = normal["user_id"]
+    s = Scorer.bootstrap(40, 3, device_key=b"m")
+    # 새 기기: 통과하면 그 순간, 추가 인증이면 OTP 통과(verified) 뒤에 기기 키를 한 번 받는다
+    t1 = pd.Timestamp(normal["ts"]) + pd.Timedelta(hours=1)
+    v = s.login(normal | dict(device_id="new_phone", ts=t1))
+    assert v["device_check"] == "new"
+    key = v["device_secret"] if v["decision"] == "allow" else s.verified(v["login_id"])["device_secret"]
+    assert key and s.verified(v["login_id"])["device_secret"] is None  # 한 번만 내려 줌
+    abroad = s.login(normal | dict(device_id="trip_phone", ts=t1 + pd.Timedelta(minutes=30), country="JP",
+                                   city="Tokyo", lat=35.68, lon=139.69, ip="88.1.2.3", ip_type="residential"))
+    assert abroad["decision"] != "allow" and abroad["device_secret"] is None  # 의심스러운 새 기기는 바로 안 줌
+    assert s.verified(abroad["login_id"])["device_secret"]
+    t2 = t1 + pd.Timedelta(hours=1)
+    again = s.login(normal | dict(device_id="new_phone", ts=t2,
+                                  device_proof=device_proof(key, uid, "new_phone", t2)))
+    assert again["device_check"] == "verified"
+    # 키를 잃은 진짜 사용자: 증명 없이 들어와 추가 인증 → OTP 통과하면 같은 키로 다시 등록
+    t3 = t2 + pd.Timedelta(hours=1)
+    lost = s.login(normal | dict(device_id="new_phone", ts=t3))
+    assert lost["device_check"] == "missing" and lost["decision"] == "step_up"
+    assert s.verified(lost["login_id"])["device_secret"] == key
+
+
+def test_dashboard_spoofed_device_preset_needs_device_proof():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_file(str(Path(__file__).parents[1] / "dashboard.py"), default_timeout=180).run()
+    next(r for r in at.radio if r.label == "예시").set_value("같은 도시 + 위조 기기").run()
+    for signed, want in ((False, "증명 없음"), (True, "기기 증명 확인")):
+        next(c for c in at.checkbox if c.label == "진짜 기기의 기기 증명 포함").set_value(signed)
+        next(b for b in at.button if b.label == "로그인 판정").click()
+        at.run()
+        assert not at.exception and any(want in m.value for m in at.markdown), signed

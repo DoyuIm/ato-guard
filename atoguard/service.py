@@ -28,6 +28,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from . import risk as R
+from .device import device_secret, proof_matches
 from .features import FeatureState, SessionState
 from .generate import generate
 from .model import AnomalyModel
@@ -45,8 +46,11 @@ def utc_now() -> pd.Timestamp:
 
 class Scorer:
     def __init__(self, bad_ips: set[str], login_model: AnomalyModel, session_model: AnomalyModel,
-                 shadow: bool = False):
+                 shadow: bool = False, device_key: bytes | None = None):
         self.shadow = shadow
+        # 기기 바인딩(device.py). 있으면 등록된 기기는 로그인마다 기기 증명이 있어야 한다.
+        self.device_key = device_key
+        self._last_proof: dict[str, pd.Timestamp] = {}  # 사용자별 마지막으로 받은 증명 시각(재전송 차단)
         self.rules = RuleState(bad_ips)
         self.features = FeatureState()
         self.sessions = SessionState()
@@ -75,15 +79,23 @@ class Scorer:
         return scorer
 
     @classmethod
-    def bootstrap(cls, n_users: int = 500, seed: int = 7, shadow: bool = False) -> "Scorer":
-        """합성 데이터 앞 30일로 준비한 채점기. 실서비스라면 로그 저장소의 과거 로그로 fit()한다."""
+    def bootstrap(cls, n_users: int = 500, seed: int = 7, shadow: bool = False,
+                  device_key: bytes | None = None) -> "Scorer":
+        """합성 데이터 앞 30일로 준비한 채점기. 실서비스라면 로그 저장소의 과거 로그로 fit()한다.
+
+        device_key가 있으면 과거 기록의 기기는 모두 이미 등록된(키를 가진) 기기로 본다.
+        """
         df, bad_ips = generate(n_users, seed)
-        return cls.fit(df[df.ts < SPLIT], bad_ips, seed, shadow)
+        scorer = cls.fit(df[df.ts < SPLIT], bad_ips, seed, shadow)
+        scorer.device_key = device_key
+        return scorer
 
     def clone(self) -> "Scorer":
         """상태(평소 패턴·IP 기록)는 복사하고 모델은 공유하는 사본. 체험용으로 원본을 오염시키지 않는다."""
         with self._lock:
-            other = Scorer(self.rules.bad_ips, self.login_model, self.session_model, self.shadow)
+            other = Scorer(self.rules.bad_ips, self.login_model, self.session_model, self.shadow,
+                           self.device_key)
+            other._last_proof = dict(self._last_proof)
             other.rules = copy.deepcopy(self.rules)
             other.features = copy.deepcopy(self.features)
             other.sessions = copy.deepcopy(self.sessions)
@@ -109,14 +121,17 @@ class Scorer:
             if last is not None and r.ts < last:
                 raise ValueError(f"이 계정의 마지막 시도({last})보다 이전 시각의 이벤트입니다.")
             score, hits = self.rules.update(r.ts, r.ip, r.user_id, r.success, r.ip_type)
+            check = self._device_check(r)
+            if check in ("missing", "invalid"):
+                hits = ",".join(h for h in (hits, "device_unverified") if h)
             f = self.features.features(r) | dict(rule_score=score, rule_hits=hits)
-            rec = ev | f | dict(action="none", session_score=float("nan"), learned=False)
+            rec = ev | f | dict(action="none", session_score=float("nan"), learned=False,
+                                device_check=check, device_unverified=int(check in ("missing", "invalid")))
             rec["model_score"] = float(self.login_model.score(pd.DataFrame([rec]))[0])
             verdict_row = R.decide(pd.DataFrame([rec])).iloc[0]
             self.features.record_attempt(r)
             if r.success and (self.shadow or verdict_row.login_decision == "allow"):
-                self.features.learn(r)
-                rec["learned"] = True
+                self._learn(rec)
             login_id = uuid.uuid4().hex
             self._logins[login_id] = rec
             while len(self._logins) > MAX_OPEN_LOGINS:
@@ -129,9 +144,36 @@ class Scorer:
         self._require_session(rec)
         with self._lock:
             if not rec["learned"]:
-                self.features.learn(SimpleNamespace(**rec))
-                rec["learned"] = True
+                self._learn(rec)
         return self._judge(login_id, rec)
+
+    def _device_check(self, r) -> str:
+        """off(바인딩 안 씀) / new(등록 안 된 기기) / verified / missing(증명 없음) / invalid(틀림·재사용)."""
+        if not self.device_key:
+            return "off"
+        h = self.features.hist.get(r.user_id)
+        if h is None or r.device_id not in h.devices:
+            return "new"
+        proof = getattr(r, "device_proof", None)
+        if not proof:
+            return "missing"
+        last = self._last_proof.get(r.user_id)
+        if (last is not None and r.ts <= last) or not proof_matches(self.device_key, r.user_id, r.device_id,
+                                                                     r.ts, proof):
+            return "invalid"
+        self._last_proof[r.user_id] = r.ts
+        return "verified"
+
+    def _learn(self, rec: dict) -> None:
+        """평소 패턴에 반영한다. 처음 보는 기기이거나 증명을 못 낸 기기라면 이때 기기 키를 한 번 내려 준다.
+
+        증명을 못 낸 기기(missing·invalid)는 추가 인증이 걸리므로 여기에 오는 건 verified()로 OTP를
+        통과한 뒤뿐이다(앱 재설치 등으로 키를 잃은 진짜 사용자의 재등록).
+        """
+        self.features.learn(SimpleNamespace(**rec))
+        rec["learned"] = True
+        if self.device_key and rec.get("device_check") in ("new", "missing", "invalid"):
+            rec["enroll_secret"] = device_secret(self.device_key, rec["user_id"], rec["device_id"])
 
     def sensitive_action(self, login_id: str, action: str) -> dict:
         if action not in R.SENSITIVE_ACTIONS:
@@ -173,5 +215,8 @@ class Scorer:
                     risk=float(row.risk), model_score=rec["model_score"],
                     session_score=None if pd.isna(rec["session_score"]) else rec["session_score"],
                     rule_hits=[h for h in rec["rule_hits"].split(",") if h],
+                    device_check=rec.get("device_check", "off"),
+                    # 등록 직후 한 번만 내려 준다(그 뒤 응답에는 없음)
+                    device_secret=rec.pop("enroll_secret", None),
                     summary=template_summary(row))
 

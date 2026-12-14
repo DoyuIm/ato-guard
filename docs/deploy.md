@@ -49,6 +49,17 @@ export ATO_API_KEY=$(openssl rand -hex 32)
 fly secrets set ATO_API_KEY="$ATO_API_KEY" -a "$APP"
 ```
 
+기기 바인딩(패스키·앱 서명과 같은 원리, README 참고)을 켜려면 기기 비밀값도 넣습니다. 적대적 테스트에서
+진짜 사용자를 흉내 낼 때 같은 값이 필요하므로 저장소 밖 파일에 둡니다.
+
+```bash
+mkdir -p ~/.config/ato-guard && (umask 077; openssl rand -hex 32 > ~/.config/ato-guard/fly_device_key)
+```
+
+```bash
+printf 'ATO_DEVICE_KEY=%s\n' "$(cat ~/.config/ato-guard/fly_device_key)" | fly secrets import --stage -a "$APP"
+```
+
 ## 3. 배포 (머신 1대)
 
 채점기는 상태를 메모리에 두므로 **머신을 1대만** 띄워야 합니다. 기본값(2대)이면 요청이 나뉘어
@@ -73,12 +84,14 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST "https://$APP.fly.dev/v1/logins
 ## 4. 적대적 테스트
 
 ```bash
-.venv/bin/python -m atoguard.redteam --url "https://$APP.fly.dev" --label fly
+.venv/bin/python -m atoguard.redteam --url "https://$APP.fly.dev" --label fly --device-key-file ~/.config/ato-guard/fly_device_key
 ```
 
 - 결과: `reports/redteam_fly.md` (건별 CSV는 같은 이름의 `.logins.csv`, `.signups.csv`, git에는 올리지 않음)
 - 요청 약 1,500건. 한국에서 도쿄 리전까지 왕복 시간 때문에 로컬보다 오래 걸립니다(수 분).
 - 머신이 멈춰 있으면 첫 요청에 켜지고 채점기 준비에 수십 초가 걸립니다. 스크립트가 `/health`로 기다립니다.
+- API 키를 파일에 두었다면 `--key-file <파일>`로 줍니다. 로컬 DNS가 `fly.dev`를 못 찾으면 `--connect-ip <앱 IP>`를 씁니다.
+- 노트북이 잠들면 네트워크가 끊겨 요청이 멈춥니다. 덮개를 열어 두거나 `caffeinate -i`를 앞에 붙여 실행하세요.
 
 **24시간 안에 다시 돌릴 때**: 이벤트 시각을 서버 기준 지난 24시간에 배치하므로, 이전 실행의 기록과 시각이 겹쳐
 409가 납니다. 머신을 재시작해 상태를 비운 뒤 돌리세요.

@@ -16,7 +16,7 @@ primary_region = "nrt"  # 도쿄. 한국에서 가장 가까운 리전
 [env]
   ATO_SEED = "7"
   ATO_USERS = "500"
-  # ATO_API_KEY는 여기에 쓰지 말고 `fly secrets set`으로 넣습니다(이 파일은 공개 저장소에 있음).
+  # ATO_API_KEY·ATO_DEVICE_KEY는 여기에 쓰지 말고 Fly secrets로 넣습니다(이 파일은 공개 저장소에 있음).
 
 [http_service]
   internal_port = 8000

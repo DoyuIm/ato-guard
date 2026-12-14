@@ -26,7 +26,8 @@ log = logging.getLogger(__name__)
 ACTION_KO = {"password_change": "비밀번호 변경", "points_redeem": "포인트 사용",
              "contact_change": "연락처 변경"}
 RULE_KO = {"known_bad_ip": "악성 IP 목록에 있음", "ip_fail_burst": "같은 IP에서 실패 급증",
-           "ip_many_accounts": "같은 IP로 여러 계정 시도", "datacenter_ip": "데이터센터 IP"}
+           "ip_many_accounts": "같은 IP로 여러 계정 시도", "datacenter_ip": "데이터센터 IP",
+           "device_unverified": "등록된 기기 ID인데 기기 증명 없음(위조 의심)"}
 
 
 def evidence(row) -> list[str]:

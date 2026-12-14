@@ -29,8 +29,12 @@ def decide(df: pd.DataFrame, step_up: float = STEP_UP, block: float = BLOCK,
     # 최소 추가 인증을 받게 한다. VPN 사용자는 OTP 한 번이 비용이다(합성 데이터 정상 사용자에는 없음).
     if "is_datacenter" in df:
         risk = np.where(df["is_datacenter"] == 1, np.maximum(risk, step_up), risk)
+    # 기기 바인딩: 등록된 기기 ID인데 기기 증명이 없거나 틀리면 위조 의심. 최소 추가 인증.
+    # 진짜 사용자라도 앱 재설치 등으로 증명을 못 낼 수 있어 바로 막지는 않고 OTP로 확인한다.
+    spoof = df["device_unverified"] == 1 if "device_unverified" in df else False
+    risk = np.where(spoof, np.maximum(risk, step_up), risk)
     # 모델 점수만으로는 차단하지 않는다. 규칙 근거나 불가능한 이동이 같이 있어야 차단.
-    hard_evidence = (df["rule_score"] > 0) | impossible
+    hard_evidence = (df["rule_score"] > 0) | impossible | spoof
     decision = np.select([(risk >= block) & hard_evidence, risk >= step_up],
                          ["block", "step_up"], "allow")
     # 로그인 직후 민감 행동은 문턱을 낮춰 한 번 더 막는다.

@@ -14,6 +14,7 @@ from atoguard import risk as R
 from atoguard.dashboard_data import (DECISION_KO, SIGNUP_KO, attack_breakdown, daily_alerts,
                                      demo_presets, hard_bot_campaign, missed_attacks, review_queue,
                                      signup_breakdown, signup_presets, signup_review, usual_session)
+from atoguard.device import device_proof, device_secret
 from atoguard.generate import generate
 from atoguard.pipeline import evaluate, run
 from atoguard.service import Scorer
@@ -25,6 +26,11 @@ st.set_page_config(page_title="ATO Guard", layout="wide")
 
 COLORS = {"추가 인증": "#e8890c", "민감 행동 전 인증": "#c9a227", "세션 2차 인증": "#7b5cc4",
           "차단": "#d1453b", "통과": "#9aa0a6"}
+
+
+DEMO_DEVICE_KEY = b"dashboard-demo-only"
+DEVICE_CHECK_KO = {"off": "바인딩 안 씀", "new": "처음 보는 기기(등록 전)", "verified": "기기 증명 확인",
+                   "missing": "증명 없음(위조 의심)", "invalid": "증명 틀림(위조 의심)"}
 
 
 @st.cache_data(show_spinner="합성 로그 생성·학습 중(약 15초)…")
@@ -54,7 +60,8 @@ def signup_scorer(seed: int) -> SignupScorer:
 
 @st.cache_resource(show_spinner="실시간 채점기 준비 중…")
 def scorer(seed: int) -> Scorer:
-    return Scorer.bootstrap(seed=seed)
+    # 체험용 기기 바인딩. 진짜 서비스의 ATO_DEVICE_KEY가 아니라 화면 시연에만 쓰는 고정값이다.
+    return Scorer.bootstrap(seed=seed, device_key=DEMO_DEVICE_KEY)
 
 
 # ---- 사이드바: 데이터와 임계값 ----
@@ -198,9 +205,9 @@ with tab_live:
     hints = {
         "평소 로그인": "이 사용자가 앞 30일 동안 가장 자주 쓴 도시·IP·기기입니다.",
         "해외 데이터센터": "처음 보는 국가·기기의 데이터센터 IP입니다.",
-        "같은 도시 + 위조 기기": "공격자가 피해자의 기기 ID를 위조하고 같은 도시에서 들어오면 로그인 시점에는 "
-                              "평소와 구분되지 않아 통과합니다. 계정 페이지 진입에 평소보다 훨씬 오래 둘러본 값"
-                              "(예: 20페이지·900초)을 넣으면 세션 2차 인증에 걸리는지 볼 수 있습니다.",
+        "같은 도시 + 위조 기기": "공격자가 피해자의 기기 ID를 베끼고 같은 도시·평소 시각에 들어온 경우입니다. "
+                              "도시·시각·기기 ID만 보면 평소와 구분되지 않지만, 기기 키가 없어 기기 증명을 붙일 수 "
+                              "없으므로 추가 인증에 걸립니다. '진짜 기기의 증명 포함'을 켜면 진짜 사용자처럼 통과합니다.",
     }
 
     def _reset_demo():
@@ -224,14 +231,21 @@ with tab_live:
                   lat=b.number_input("위도", -90.0, 90.0, p["lat"], key=k + "lat"),
                   lon=c3.number_input("경도", -180.0, 180.0, p["lon"], key=k + "lon"),
                   success=True, ts=p["ts"])
-        st.caption(f"로그인 시각: {p['ts']:%Y-%m-%d %H:%M} (이 사용자의 마지막 기록 하루 뒤, 같은 시각)")
+        st.caption(f"로그인 시각: {p['ts']:%Y-%m-%d %H:%M} UTC (이 사용자의 마지막 기록 하루 뒤, 같은 시각)")
+        signed = st.checkbox("진짜 기기의 기기 증명 포함", name != "같은 도시 + 위조 기기", key=k + "proof",
+                             help="진짜 기기는 등록 때 받은 기기 키로 로그인마다 증명을 만듭니다. "
+                                  "기기 ID를 베낀 공격자는 키가 없어 증명을 못 붙입니다.")
         if st.form_submit_button("로그인 판정"):
+            if signed:
+                sec = device_secret(DEMO_DEVICE_KEY, ev["user_id"], ev["device_id"])
+                ev["device_proof"] = device_proof(sec, ev["user_id"], ev["device_id"], ev["ts"])
             demo = scorer(seed).clone()
             st.session_state.update(demo=demo, verdict=demo.login(ev))
             st.session_state.pop("session_verdict", None)
 
     def _show(v: dict, title: str) -> None:
         st.markdown(f"**{title}: {DECISION_KO[v['decision']]}** · 로그인 위험도 {v['risk']:.4f}"
+                    + f" · 기기: {DEVICE_CHECK_KO[v['device_check']]}"
                     + (f" · 걸린 규칙: {', '.join(v['rule_hits'])}" if v["rule_hits"] else ""))
         st.info(v["summary"])
 

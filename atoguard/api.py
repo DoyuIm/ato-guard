@@ -58,6 +58,9 @@ class LoginEvent(BaseModel):
     ua: Literal["mobile", "pc"]
     success: bool
     ts: datetime | None = Field(None, description="UTC 기준. 시간대가 있으면 UTC로 바꾸고, 없으면 UTC로 본다. 비우면 지금")
+    device_proof: str | None = Field(None, max_length=128,
+                                     description="등록된 기기가 기기 키로 만든 증명(atoguard.device.device_proof). "
+                                                 "보낼 때는 ts도 함께 보낸다")
 
     @field_validator("ip")
     @classmethod
@@ -87,6 +90,10 @@ class Verdict(BaseModel):
     model_score: float
     session_score: float | None
     rule_hits: list[str]
+    device_check: Literal["off", "new", "verified", "missing", "invalid"] = Field(
+        description="기기 바인딩 결과. missing·invalid면 위조 의심으로 최소 추가 인증")
+    device_secret: str | None = Field(
+        None, description="기기가 등록된 순간에만 한 번 내려 주는 기기 키. 기기 안에 보관하고 이후 증명에 쓴다")
     summary: str
 
 
@@ -139,6 +146,7 @@ def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None 
     /health는 호스트의 상태 확인용으로 열어 둔다. 키가 없으면 인증 없이 동작한다(로컬 개발 전용).
     """
     key = api_key if api_key is not None else os.environ.get("ATO_API_KEY", "")
+    device_key = os.environ.get("ATO_DEVICE_KEY", "").encode() or None  # 있으면 기기 바인딩 사용
     if not key:
         logging.getLogger(__name__).warning(
             "ATO_API_KEY가 없어 인증 없이 동작합니다. 공개 배포 전에 반드시 설정하세요.")
@@ -153,7 +161,8 @@ def create_app(scorer: Scorer | None = None, signup_scorer: SignupScorer | None 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         seed = int(os.environ.get("ATO_SEED", 7))
-        app.state.scorer = scorer or Scorer.bootstrap(int(os.environ.get("ATO_USERS", 500)), seed)
+        app.state.scorer = scorer or Scorer.bootstrap(int(os.environ.get("ATO_USERS", 500)), seed,
+                                                      device_key=device_key)
         app.state.signups = signup_scorer or SignupScorer.bootstrap(seed)
         yield
 

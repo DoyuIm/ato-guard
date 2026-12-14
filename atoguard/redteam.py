@@ -21,6 +21,10 @@ API는 같은 계정·가입의 시간 역순을 거절(409)하므로, 24시간 
   5 같은 도시 위조 기기(회피)  피해자 도시의 국내 IP, 피해자 기기 ID·종류, 평소 시각으로 로그인 →
                         계정 페이지까지 오래 둘러봄 → 포인트 사용
   5b 위조 기기 + 세션 흉내(회피)  5와 같지만 계정 페이지까지 피해자의 평소 탐색 습관대로 들어감
+  5c 5b + 가짜 기기 증명      기기 키 없이 지어낸 증명을 붙임(기기 바인딩이 서명을 제대로 거르는지)
+
+기기 바인딩(--device-key-file): 서버가 ATO_DEVICE_KEY로 기기 바인딩을 켰다면 같은 값을 주어 진짜 사용자가
+자기 기기 키로 증명을 붙이게 한다. 주지 않으면 진짜 사용자도 증명이 없어 오탐으로 잡힌다.
 """
 from __future__ import annotations
 
@@ -36,6 +40,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
+from .device import device_proof, device_secret
 from .generate import FOREIGN, KR_CITIES, generate
 from .pipeline import SPLIT
 
@@ -137,7 +142,7 @@ def build_logins(v: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, rng) -
     users = list(v.index)
     rng.shuffle(users)
     pools = {"normal": users[:200], "s2": users[200:220], "s5": users[220:240], "s5b": users[240:260],
-             "rest": users[260:]}
+             "s5c": users[260:280], "rest": users[280:]}
     ev = []
 
     # 정상 사용자: 평소 도시·기기·IP·시각. 일부는 계정 페이지를 평소 습관대로 방문, 일부는 민감 행동
@@ -149,7 +154,7 @@ def build_logins(v: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, rng) -
         ev.append(dict(scenario="정상", kind="정상 로그인", attack=False, ts=_at_hour(end, u.usual_hour, rng),
                        body=dict(user_id=uid, ip=u.ip, ip_type="mobile" if u.ip.startswith("223") else "residential",
                                  country="KR", city=u.city, lat=u.lat, lon=u.lon, device_id=u.device_id,
-                                 ua=u.ua, success=True), **follow))
+                                 ua=u.ua, success=True), sign=True, **follow))  # 진짜 기기: 기기 증명을 붙임
 
     # 1 크리덴셜 스터핑: 데이터센터 IP 15개, 30분, 계정 400개(겹쳐도 됨), 2%가 비밀번호 맞음
     t0 = start + pd.Timedelta(hours=float(rng.uniform(2, 20)))
@@ -191,16 +196,20 @@ def build_logins(v: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, rng) -
     #   → 계정 페이지까지 오래 둘러봄 → 포인트 사용
     # 5b 같은 공격자가 세션까지 흉내: 계정 페이지까지 피해자의 평소 페이지 수·시간대로 들어감
     #    (피해자의 탐색 습관을 알거나 우연히 비슷한 경우. 이 설계가 막을 수 있는 한계를 보려는 시나리오)
+    # 5c 5b에 기기 증명까지 지어내 붙임(기기 키가 없으니 아무 값이나): 서명 검증이 제대로 거르는지 본다
     for name, pool, kind in (("5 같은 도시 위조 기기", "s5", "위조 기기 탈취"),
-                             ("5b 위조 기기 + 세션 흉내", "s5b", "위조 기기 + 세션 흉내")):
+                             ("5b 위조 기기 + 세션 흉내", "s5b", "위조 기기 + 세션 흉내"),
+                             ("5c 5b + 가짜 기기 증명", "s5c", "위조 기기 + 가짜 증명")):
         for uid in pools[pool]:
             u = v.loc[uid]
             page = ((int(rng.integers(12, 25)), float(rng.uniform(500, 1200))) if pool == "s5"
                     else (max(0, round(u.pages + rng.normal(0, 1))), max(1.0, u.secs * rng.uniform(0.7, 1.4))))
+            body = dict(user_id=uid, ip=_ip(rng, "223"), ip_type="mobile", country="KR", city=u.city,
+                        lat=u.lat, lon=u.lon, device_id=u.device_id, ua=u.ua, success=True)
+            if pool == "s5c":
+                body["device_proof"] = rng.bytes(32).hex()
             ev.append(dict(scenario=name, kind=kind, attack=True, ts=_at_hour(end, u.usual_hour, rng),
-                           body=dict(user_id=uid, ip=_ip(rng, "223"), ip_type="mobile", country="KR", city=u.city,
-                                     lat=u.lat, lon=u.lon, device_id=u.device_id, ua=u.ua, success=True),
-                           page=page, action="points_redeem"))
+                           body=body, page=page, action="points_redeem"))
     return sorted(ev, key=lambda e: e["ts"])
 
 
@@ -252,7 +261,10 @@ def build_signups(start: pd.Timestamp, end: pd.Timestamp, rng) -> list[dict]:
 
 # ---- 실행 ----
 
-def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print) -> tuple[pd.DataFrame, pd.DataFrame]:
+def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print,
+        device_master: bytes | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """device_master: 서버의 ATO_DEVICE_KEY. 주면 진짜 사용자는 자기 기기 키로 증명을 붙인다
+    (진짜 기기는 등록 때 받은 키를 갖고 있다는 가정을 흉내 낸 것. 공격자는 이 값을 쓰지 않는다)."""
     rng = np.random.default_rng(rng_seed)
     end = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s") - pd.Timedelta(minutes=1)  # 서버와 같은 UTC 기준
     start = end - WINDOW
@@ -263,7 +275,11 @@ def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print) -> tu
 
     out = []
     for i, e in enumerate(logins, 1):
-        r = client.post("/v1/logins", e["body"] | dict(ts=e["ts"]))
+        body = e["body"] | dict(ts=e["ts"])
+        if device_master and e.get("sign"):
+            uid, dev = body["user_id"], body["device_id"]
+            body["device_proof"] = device_proof(device_secret(device_master, uid, dev), uid, dev, e["ts"])
+        r = client.post("/v1/logins", body)
         login_decision = r["decision"]
         final = r
         if e["body"]["success"] and r["decision"] != "block":
@@ -312,12 +328,14 @@ def summarize(logins: pd.DataFrame, signups: pd.DataFrame) -> pd.DataFrame:
 
 
 def write_report(label: str, url: str, logins: pd.DataFrame, signups: pd.DataFrame, path: Path, secs: float,
-                 calls: int) -> str:
+                 calls: int, binding: bool = False) -> str:
     s = summarize(logins, signups)
     pct = lambda x: "-" if pd.isna(x) else f"{x:.0%}"
     lines = [f"# 적대적 테스트 결과 ({label})", "",
              f"대상: `{url}` · 요청 {calls:,}건 · {secs:.0f}초. 시각은 서버 기준 지난 24시간에 배치해 시간순으로 보냈다.",
-             "피해자는 서버가 아는 합성 사용자다. 공격자는 탐지 쪽 생성기와 별도로 구현했다.", "",
+             "피해자는 서버가 아는 합성 사용자다. 공격자는 탐지 쪽 생성기와 별도로 구현했다.",
+             "기기 바인딩: " + ("**켜짐**. 진짜 사용자는 자기 기기 키로 증명을 붙이고, 공격자는 기기 키가 없다."
+                              if binding else "꺼짐(기기 ID 문자열을 그대로 믿음)."), "",
              "| 시나리오 | 대상 | 건수 | 막은 비율 | 첫 단계(로그인·가입 시점)에서 막음 | 실패 시도 차단 |",
              "|---|---|---|---|---|---|"]
     for r in s.itertuples():
@@ -360,6 +378,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=int(os.environ.get("ATO_SEED", 7)), help="서버의 ATO_SEED와 같게")
     ap.add_argument("--rng", type=int, default=2026, help="공격 시나리오 난수 시드")
     ap.add_argument("--key-file", help="API 키를 담은 파일(키를 명령줄·환경변수에 노출하지 않을 때)")
+    ap.add_argument("--device-key-file", help="서버의 ATO_DEVICE_KEY를 담은 파일. 주면 진짜 사용자가 기기 증명을 붙인다")
     ap.add_argument("--connect-ip", help="URL의 호스트 이름 대신 이 IP로 접속(로컬 DNS가 안 될 때). "
                                          "TLS 인증서는 원래 호스트 이름으로 그대로 검증한다")
     a = ap.parse_args()
@@ -371,9 +390,10 @@ def main() -> None:
     print(f"{a.url} 준비 확인…")
     client.wait_ready()
     t0 = time.time()
-    logins, signups = run(client, a.users, a.seed, a.rng)
+    master = Path(a.device_key_file).expanduser().read_text().strip().encode() if a.device_key_file else None
+    logins, signups = run(client, a.users, a.seed, a.rng, device_master=master)
     path = Path("reports") / f"redteam_{a.label}.md"
-    print(write_report(a.label, a.url, logins, signups, path, time.time() - t0, client.calls))
+    print(write_report(a.label, a.url, logins, signups, path, time.time() - t0, client.calls, binding=bool(master)))
     logins.to_csv(path.with_suffix(".logins.csv"), index=False)
     signups.to_csv(path.with_suffix(".signups.csv"), index=False)
     print(f"저장: {path}")
