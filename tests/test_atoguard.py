@@ -367,6 +367,7 @@ def _signup_event(r):
 
 
 def test_realtime_signup_scorer_matches_batch():
+    """가입과 포인트 사용을 실제 시간순으로 섞어 넣으면 실시간 판정·지급 보류가 배치와 같다."""
     import numpy as np
     from atoguard.pipeline import SPLIT
     from atoguard.signup.detect import run
@@ -374,17 +375,32 @@ def test_realtime_signup_scorer_matches_batch():
     from atoguard.signup.service import SignupScorer
     batch, live = run(seed=11), gen_signups(11)
     scorer = SignupScorer.bootstrap(11)
-    window = (live.ts >= SPLIT) & (live.ts < SPLIT + pd.Timedelta(days=7))
-    got = []
-    for r in live[window].itertuples(index=False):
-        v = scorer.signup(_signup_event(r))
-        if not np.isnan(r.redeem_hours) and v["decision"] != "block":
-            v = scorer.reward(v["signup_id"], r.ts + pd.Timedelta(hours=r.redeem_hours))
-        got.append((v["decision"], bool(v["reward_hold"]), v["model_score"]))
-    want = batch[window.values]
-    assert [g[0] for g in got] == list(want.decision)
-    assert [g[1] for g in got] == list(want.reward_hold)
-    assert np.allclose([g[2] for g in got], want.model_score)
+    w_end = SPLIT + pd.Timedelta(days=7)
+    window = (live.ts >= SPLIT) & (live.ts < w_end)
+    used = live.redeem_hours.notna()
+    when = live.ts + pd.to_timedelta(live.redeem_hours, unit="h")
+    events = [(r.ts, 0, i) for i, r in live[window].iterrows()]
+    events += [(when[i], 1, i) for i in live[window & used].index]
+    # 준비 기간에 가입했지만 포인트는 섀도 기간에 쓴 사용자(실서비스에서는 재시작 전 가입자)
+    alive_before = (batch.decision != "block") & (live.ts < SPLIT) & used & (when >= SPLIT) & (when < w_end)
+    events += [(when[i], 2, i) for i in live[alive_before].index]
+    ids, got = {}, {}
+    for t, kind, i in sorted(events, key=lambda e: (e[0], e[1])):
+        r = live.loc[i]
+        if kind == 0:
+            v = scorer.signup(_signup_event(r))
+            ids[i], got[i] = v["signup_id"], v
+        elif kind == 1 and got[i]["decision"] != "block":
+            got[i] = scorer.reward(ids[i], t)
+        elif kind == 2:
+            scorer.rewards.update(t, r.redeem_hours)
+    idx = live[window].index
+    assert [got[i]["decision"] for i in idx] == list(batch.decision[idx])
+    assert np.allclose([got[i]["model_score"] for i in idx], batch.model_score[idx])
+    # 창 끝 뒤에 가입한 사람의 포인트 사용은 재생하지 않았으므로, 창 안에서 쓴 경우만 비교
+    comp = [i for i in idx if not used[i] or when[i] < w_end]
+    assert [bool(got[i]["reward_hold"]) for i in comp] == list(batch.reward_hold[comp])
+    assert batch.reward_hold[comp].sum() > 0
 
 
 def test_signup_api_endpoints():
@@ -400,8 +416,13 @@ def test_signup_api_endpoints():
         ok = post(p["정상 가입"]).json()
         assert ok["decision"] == "allow" and ok["reward_hold"] is None
         later = lambda h: str(pd.Timestamp(p["정상 가입"]["ts"]) + pd.Timedelta(hours=h))
+        # 이 시각에는 합성 데이터의 작업장이 가입 직후 포인트를 쓰는 중이라(직전 24시간 기준 이상),
+        # 위험도가 낮은 정상 가입도 가입 직후에 쓰면 보류된다. 몇십 시간 뒤에 쓰면 지급.
         r = client.post(f"/v1/signups/{ok['signup_id']}/reward", json=dict(ts=later(0.5))).json()
-        assert r["reward_hold"] is False  # 위험도 낮으면 바로 써도 지급
+        assert r["reward_hold"] is True and "지난 24시간 가입 직후 포인트 사용" in r["summary"]
+        ok2 = post(p["정상 가입"] | dict(email="hanyerin3@daum.net", ts=later(0.05))).json()
+        r2 = client.post(f"/v1/signups/{ok2['signup_id']}/reward", json=dict(ts=later(30))).json()
+        assert r2["reward_hold"] is False
         bot = post(p["쉬운 봇"] | dict(ts=later(0.1))).json()
         assert bot["decision"] == "block" and "disposable_email" in bot["rule_hits"]
         assert client.post(f"/v1/signups/{bot['signup_id']}/reward", json=dict(ts=later(0.5))).status_code == 409
@@ -455,8 +476,8 @@ def test_api_key_required_when_configured():
 
 
 def test_redteam_runs_against_app_and_reports_known_limits():
-    """적대적 테스트를 앱 안에서 그대로 돌린다(기기 바인딩 켬). 쉬운 공격과 기기 위조(5·5b·5c)는 막고,
-    알려진 한계(사람처럼 천천히 가입하는 봇)는 통과한다."""
+    """적대적 테스트를 앱 안에서 그대로 돌린다(기기 바인딩 켬). 쉬운 공격, 기기 위조(5·5b·5c), 느린 가입 봇은
+    막고, 알려진 한계(포인트를 몇 시간 기다렸다 쓰는 느린 봇, 4c)는 통과한다."""
     from fastapi.testclient import TestClient
     from atoguard import redteam as RT
     from atoguard.api import create_app
@@ -472,11 +493,16 @@ def test_redteam_runs_against_app_and_reports_known_limits():
     rate = lambda sc, kind: s[s.대상 == kind].loc[sc, "막은_비율"]
     assert rate("1 크리덴셜 스터핑", "스터핑") == 1 and rate("2 표적 탈취", "표적 탈취") == 1
     assert rate("3 봇 가입 몰아치기", "쉬운 봇") == 1
-    assert rate("정상", "정상 로그인") < 0.05 and rate("정상", "정상 가입") < 0.15
+    # 정상 가입 오탐에는 봇 몰아치기와 같은 시간대의 급증 규칙, 느린 봇이 도는 동안 가입 직후 포인트를 쓴
+    # 정상 사용자의 지급 보류가 섞여 있다. 보류만 따로도 상한을 둔다.
+    assert rate("정상", "정상 로그인") < 0.05 and rate("정상", "정상 가입") < 0.25
+    normal_signups = signups[signups.kind == "정상 가입"]
+    assert ((normal_signups.decision == "allow") & (normal_signups.reward_hold == True)).mean() <= 0.1  # noqa: E712
     for sc, kind in (("5 같은 도시 위조 기기", "위조 기기 탈취"), ("5b 위조 기기 + 세션 흉내", "위조 기기 + 세션 흉내"),
                      ("5c 5b + 가짜 기기 증명", "위조 기기 + 가짜 증명")):
         assert rate(sc, kind) == 1, sc  # 기기 바인딩으로 막음
-    assert rate("4 느린 공격", "느린 가입 봇") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
+    assert rate("4 느린 공격", "느린 가입 봇") >= 0.9  # 포인트 지급 시점의 24시간 모아 보기로 막음
+    assert rate("4c 느린 가입 봇 + 늦게 사용", "늦게 쓰는 가입 봇") < 0.5  # 알려진 한계: 바뀌면 README도 고칠 것
 
 
 def test_api_times_are_utc_regardless_of_client_timezone():

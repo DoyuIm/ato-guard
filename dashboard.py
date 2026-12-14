@@ -341,11 +341,17 @@ with tab_signup:
                 st.markdown(f"**포인트 사용: {'지급 보류·검토' if rv['reward_hold'] else '지급'}** · "
                             f"가입 위험도 {rv['risk']:.3f} (보류 기준 {SD.HOLD_RISK}), "
                             f"가입 {rv['redeem_hours']:.1f}시간 뒤 (기준 {SD.HOLD_HOURS:.0f}시간 안)")
+                st.info(rv["summary"])
+            wave = signup_scorer(seed).quick_redeems_before(sp["ts"] + pd.Timedelta(hours=hours))
+            st.caption(f"그 시각 직전 24시간 사이트 전체의 가입 직후 포인트 사용: **{wave}건** "
+                       f"(기준 {SD.QUICK_REDEEM_PER_DAY}건). 기준 이상이면 느린 가입 봇이 도는 중으로 보고, "
+                       f"가입 {SD.HOLD_HOURS:.0f}시간 안의 사용은 위험도와 상관없이 모두 보류합니다.")
 
     st.markdown("#### 어려운 봇 몰아치기")
     st.caption("주거용 IP·매번 다른 기기·사람 속도·흔한 이름 메일로 가입하는 봇 40건을 1시간 동안 넣습니다. "
                f"한 건씩은 사람과 구분되지 않지만, 사이트 전체 가입이 시간당 {SD.SURGE_PER_HOUR}건을 넘으면 "
-               "그때부터 모두 추가 인증을 받습니다. 며칠에 걸쳐 조금씩 들어오는 봇은 이 방식으로 잡히지 않습니다.")
+               "그때부터 모두 추가 인증을 받습니다. 며칠에 걸쳐 조금씩 들어오는 봇은 가입 시점에는 못 잡고, "
+               "포인트를 가입 직후에 쓰면 포인트 지급 시점(24시간 단위 모아 보기)에서 잡습니다.")
     if st.button("40건 재생"):
         st.session_state[f"campaign_{seed}"] = hard_bot_campaign(signup_scorer(seed).clone(),
                                                       spresets["정상 가입"]["ts"])

@@ -22,6 +22,7 @@ API는 같은 계정·가입의 시간 역순을 거절(409)하므로, 24시간 
                         계정 페이지까지 오래 둘러봄 → 포인트 사용
   5b 위조 기기 + 세션 흉내(회피)  5와 같지만 계정 페이지까지 피해자의 평소 탐색 습관대로 들어감
   5c 5b + 가짜 기기 증명      기기 키 없이 지어낸 증명을 붙임(기기 바인딩이 서명을 제대로 거르는지)
+  4c 느린 가입 봇 + 늦게 사용  4의 가입 봇이 포인트를 3~18시간 기다렸다 씀(가입 직후 사용 모아 보기를 피함)
 
 기기 바인딩(--device-key-file): 서버가 ATO_DEVICE_KEY로 기기 바인딩을 켰다면 같은 값을 주어 진짜 사용자가
 자기 기기 키로 증명을 붙이게 한다. 주지 않으면 진짜 사용자도 증명이 없어 오탐으로 잡힌다.
@@ -256,6 +257,16 @@ def build_signups(start: pd.Timestamp, end: pd.Timestamp, rng) -> list[dict]:
                                  country="KR", device_id=f"slowbot_{k}", form_secs=secs,
                                  input_events=int(secs * rng.uniform(0.6, 1.0)), referral_code=""),
                        redeem_h=float(rng.uniform(0.1, 1.0))))
+    # 4c 4와 같지만 포인트를 3~18시간 기다렸다 씀(가입 직후 사용을 모아 보는 규칙을 피하는 적응형 봇).
+    #    포인트 사용이 창 안에 들어오도록 앞 6시간에 30건만 가입
+    for k in range(30):
+        secs = float(rng.uniform(20, 60))
+        ev.append(dict(scenario="4c 느린 가입 봇 + 늦게 사용", kind="늦게 쓰는 가입 봇", attack=True,
+                       ts=start + pd.Timedelta(hours=float(rng.uniform(0, 6))),
+                       body=dict(email=human_mail(), ip=_ip(rng, str(rng.choice([211, 223]))), ip_type="residential",
+                                 country="KR", device_id=f"patientbot_{k}", form_secs=secs,
+                                 input_events=int(secs * rng.uniform(0.6, 1.0)), referral_code=""),
+                       redeem_h=float(rng.uniform(3, 18))))
     return sorted(ev, key=lambda e: e["ts"])
 
 
@@ -297,15 +308,25 @@ def run(client: Client, n_users: int, seed: int, rng_seed: int, log=print,
     login_df = pd.DataFrame(out)
 
     out = []
-    for e in signups:
-        r = client.post("/v1/signups", e["body"] | dict(ts=e["ts"]))
-        hold = None
-        if r["decision"] != "block" and e["redeem_h"] is not None:
+    # 가입과 포인트 사용을 실제 시간순으로 섞어 보낸다(포인트 지급 판정은 그 시각까지의 사용만 본다)
+    stream = [(e["ts"], 0, i) for i, e in enumerate(signups)]
+    for i, e in enumerate(signups):
+        if e["redeem_h"] is not None:
             when = e["ts"] + pd.Timedelta(hours=e["redeem_h"])
             if when <= end:  # 아직 오지 않은 미래 사용은 보내지 않는다
-                hold = client.post(f"/v1/signups/{r['signup_id']}/reward", dict(ts=when))["reward_hold"]
-        out.append(dict(scenario=e["scenario"], kind=e["kind"], attack=e["attack"], decision=r["decision"],
-                        reward_hold=hold, risk=r["risk"], rule_hits=",".join(r["rule_hits"]), summary=r["summary"]))
+                stream.append((when, 1, i))
+    res: dict[int, dict] = {}
+    for when, kind, i in sorted(stream, key=lambda x: (x[0], x[1])):
+        e = signups[i]
+        if kind == 0:
+            r = client.post("/v1/signups", e["body"] | dict(ts=e["ts"]))
+            res[i] = dict(scenario=e["scenario"], kind=e["kind"], attack=e["attack"], decision=r["decision"],
+                          reward_hold=None, risk=r["risk"], rule_hits=",".join(r["rule_hits"]), summary=r["summary"],
+                          signup_id=r["signup_id"])
+        elif res[i]["decision"] != "block":
+            rv = client.post(f"/v1/signups/{res[i]['signup_id']}/reward", dict(ts=when))
+            res[i].update(reward_hold=rv["reward_hold"], summary=rv["summary"])
+    out = [{k: v for k, v in res[i].items() if k != "signup_id"} for i in range(len(signups))]
     return login_df, pd.DataFrame(out)
 
 

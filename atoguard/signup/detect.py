@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from collections import defaultdict, deque
@@ -34,6 +35,11 @@ MEDIUM = {"datacenter_ip": "데이터센터 IP", "too_fast": "가입 양식을 5
           "referral_burst": "같은 추천 코드가 3일 내 5회 이상 쓰임"}
 VERIFY, BLOCK = 0.97, 0.995   # 가입 시점 추가 인증 / 차단
 HOLD_RISK, HOLD_HOURS = 0.7, 2.0  # 포인트 지급 보류: 위험도 0.7 이상이면서 가입 2시간 안에 사용
+# 가입 직후(HOLD_HOURS 안) 포인트 사용이 사이트 전체에서 24시간에 이만큼 이상이면, 위험도와 상관없이
+# 가입 직후 사용은 모두 지급 보류. 한 건씩은 사람과 같은 '느린 가입 봇'을 하루 단위로 모아서 잡는다.
+# 정상 가입만 보면 24시간 최대 2~4건(시드 5개)이라 그보다 높게 잡았다. 서비스 규모에 맞게 다시 정해야 한다.
+QUICK_REDEEM_PER_DAY = 5
+QUICK_REDEEM_WINDOW = pd.Timedelta(hours=24)
 
 
 def _window(q: deque, ts, width):
@@ -78,6 +84,37 @@ class SignupState:
         return f
 
 
+class RewardState:
+    """사이트 전체의 '가입 직후 포인트 사용' 시각을 들고, 각 사용 직전 24시간 동안 몇 건이었는지 센다.
+
+    배치와 실시간이 같이 쓴다. 실시간 요청은 대체로 시간순이지만 조금 뒤섞여도 되도록 정렬 목록으로 둔다.
+    """
+
+    def __init__(self):
+        self.times: list[pd.Timestamp] = []
+
+    def update(self, when: pd.Timestamp, hours_after_signup: float) -> int:
+        """when 직전 24시간의 가입 직후 사용 건수(자기 자신 제외)를 돌려주고, 이번 사용이 가입 직후면 기록한다."""
+        lo = bisect.bisect_right(self.times, when - QUICK_REDEEM_WINDOW)
+        hi = bisect.bisect_left(self.times, when)
+        count = hi - lo
+        if hours_after_signup < HOLD_HOURS:
+            bisect.insort(self.times, when)
+            cut = bisect.bisect_right(self.times, self.times[-1] - 2 * QUICK_REDEEM_WINDOW)
+            del self.times[:cut]  # 오래된 기록은 버린다(조금 늦게 온 요청을 위해 창의 2배까지는 둔다)
+        return count
+
+
+def quick_redeem_counts(df: pd.DataFrame) -> pd.Series:
+    """배치용: 포인트를 쓴 가입마다, 그 사용 직전 24시간의 사이트 전체 가입 직후 사용 건수. 안 쓴 가입은 NaN."""
+    used = df[df.redeem_hours.notna()]
+    when = used.ts + pd.to_timedelta(used.redeem_hours, unit="h")
+    state, out = RewardState(), pd.Series(np.nan, index=df.index)
+    for i in when.sort_values(kind="stable").index:
+        out[i] = state.update(when[i], used.redeem_hours[i])
+    return out
+
+
 def build_signup_features(df: pd.DataFrame) -> pd.DataFrame:
     """시간순 가입 df에 SIGNUP_FEATURES를 붙인다. 과거 가입만 본다."""
     state = SignupState()
@@ -106,17 +143,24 @@ def decide_signup(df: pd.DataFrame, verify: float = VERIFY, block: float = BLOCK
     risk = np.maximum(df.rule_score, df.model_score)
     decision = np.select([(risk >= block) & df.strong_rule, risk >= verify], ["block", "verify"], "allow")
     quick = df.redeem_hours < HOLD_HOURS  # NaN(포인트 안 씀)은 False
-    hold = (decision != "block") & quick & (risk >= HOLD_RISK)
+    # 가입 직후 사용이 사이트 전체에서 몰리는 중이면 위험도와 상관없이 보류(느린 가입 봇)
+    wave = (df["quick_redeems_24h"] >= QUICK_REDEEM_PER_DAY) if "quick_redeems_24h" in df else False
+    hold = (decision != "block") & quick & ((risk >= HOLD_RISK) | wave)
     return df.assign(risk=risk, decision=decision, reward_hold=hold)
 
 
-def run(seed: int = 7, clean_train: bool = True, surge_rule: bool = True) -> pd.DataFrame:
-    """clean_train, surge_rule은 효과 비교용 스위치. 운영값은 둘 다 True."""
+def run(seed: int = 7, clean_train: bool = True, surge_rule: bool = True,
+        redeem_wave: bool = True) -> pd.DataFrame:
+    """clean_train, surge_rule, redeem_wave는 효과 비교용 스위치. 운영값은 모두 True."""
     df = apply_signup_rules(build_signup_features(generate(seed)), surge_rule)
     # 라벨은 쓰지 않는다. 다만 학습 기간 가입의 약 4분의 1이 봇이라, 그대로 학습하면 '상위 3%'가 봇 무리 안에
     # 들어가 모델이 무뎌진다. 규칙에 하나도 걸리지 않은 가입만으로 학습한다(라벨 없이 할 수 있는 정제).
     train = df[(df.ts < SPLIT) & ((df.rule_score == 0) | (not clean_train))]
     df["model_score"] = AnomalyModel(seed, SIGNUP_FEATURES).fit(train).score(df)
+    if redeem_wave:
+        # 차단된 가입은 계정이 없어 포인트를 쓸 수 없으므로 세지 않는다(실시간 API도 409로 거절)
+        alive = decide_signup(df).decision != "block"
+        df["quick_redeems_24h"] = quick_redeem_counts(df[alive]).reindex(df.index)
     return decide_signup(df)
 
 
